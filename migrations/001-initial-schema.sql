@@ -455,12 +455,13 @@ INSERT OR IGNORE INTO chargepoint_init_variables (component, variable, value, en
   ('TxCtrlr', 'TxStopPoint',                   'EVConnected', 0),
   ('TxCtrlr', 'MaxEnergyOnInvalidId',          '0', 0),     -- Wh, 0 = désactivé
   -- SampledDataCtrlr — Mesures périodiques
-  ('SampledDataCtrlr', 'SampledDataEnabled',              'true', 0),
-  ('SampledDataCtrlr', 'SampledDataTxUpdatedInterval',    '60', 0),   -- secondes, was MeterValueSampleInterval
-  ('SampledDataCtrlr', 'SampledDataTxUpdatedMeasurands',  'Energy.Active.Import.Register,Power.Active.Import', 0),
-  ('SampledDataCtrlr', 'SampledDataTxStartedMeasurands',  '', 0),
-  ('SampledDataCtrlr', 'SampledDataTxEndedMeasurands',    'Energy.Active.Import.Register', 0),
-  ('SampledDataCtrlr', 'SampledDataAlignedDataInterval',  '0', 0),    -- was ClockAlignedDataInterval
+  ('SampledDataCtrlr', 'Enabled',              'true', 0),
+  ('SampledDataCtrlr', 'TxUpdatedInterval',    '60', 0),   -- secondes, was MeterValueSampleInterval
+  ('SampledDataCtrlr', 'TxUpdatedMeasurands',  'Energy.Active.Import.Register,Power.Active.Import', 0),
+  ('SampledDataCtrlr', 'TxStartedMeasurands',  '', 0),
+  ('SampledDataCtrlr', 'TxEndedMeasurands',    'Energy.Active.Import.Register', 0),
+  -- AlignedDataCtrlr — Mesures alignées sur l'horloge
+  ('AlignedDataCtrlr', 'Interval',             '0', 0),    -- secondes, was ClockAlignedDataInterval
   -- AuthCtrlr — Autorisation
   ('AuthCtrlr', 'AuthorizeRemoteStart',        'false', 1),  -- badges générés : pas d'Authorize préalable
   ('AuthCtrlr', 'LocalAuthorizeOffline',       'true', 0),
