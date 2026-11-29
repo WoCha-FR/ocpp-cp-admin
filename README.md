@@ -105,7 +105,7 @@ OCPP CP Admin enables monitoring and managing electric vehicle charging infrastr
 - Periodic (weekly) or relative scheduling with configurable power per time slot
 - Absolute and recurring profiles are anchored by a "schedule start" (`startSchedule`, optional): when left empty, absolute profiles start at their validity start (or now) and recurring ones at today's midnight UTC; period offsets are seconds from that anchor. Maximum-limit profiles apply to the whole station (connector 0)
 - Targeted or full profile clearing via `ClearChargingProfile`
-- Automatic re-application of managed profiles on charge point reconnection
+- Managed profiles sent again when the charge point is initialized (first connection, **Reset**, identity change); the charge point then keeps them, across reconnections and reboots. The **Reset and re-apply** button clears the charge point's profiles and sends the stored ones again
 
 ### Connector Reservations
 - Reserve a connector (1.6) or an EVSE (2.0.1) for a given RFID badge via `ReserveNow`
@@ -379,6 +379,7 @@ Values from `config.json` can be overridden by environment variables. The JSON f
 |---|---|---|
 | `CPADMIN_WEBUI_HTTPS_ENABLED` | `webui.https.enabled` | `true` (enable native HTTPS on the web interface) |
 | `CPADMIN_OCPP_WSS_ENABLED` | `ocpp.wss.enabled` | `true` (enable native WSS on the OCPP server) |
+| `CPADMIN_OCPP_WSS_PROXY_PROTOCOL` | `ocpp.wss.proxyProtocol` | `true` (WSS behind Traefik in TCP passthrough: real charge point address) |
 
 ### OCPP Behavior
 
@@ -540,6 +541,7 @@ Required fields are validated before saving. The application restarts automatica
     "enabled": false,
     "wssPort": 9001,
     "strictClientCert": false,
+    "proxyProtocol": false,
     "ocppWsUrl": "wss://ws.cpadmin.local:9001",
     "rsa": { "certFile": "...", "keyFile": "..." },
     "ecdsa": { "certFile": "...", "keyFile": "..." },
@@ -571,6 +573,7 @@ Required fields are validated before saving. The application restarts automatica
 | `v201.enforceSecurityProfile` | Reject OCPP 2.0.1 connections that meet none of the 3 security profiles recognized by the spec (default: `false`) — see [OCPP security profile enforcement](#ocpp-security-profile-enforcement) |
 | `wss.enabled` | Enable WebSocket Secure (TLS) |
 | `wss.strictClientCert` | Require a valid client certificate |
+| `wss.proxyProtocol` | Read the charge points' real address from the PROXY protocol header (v1 or v2) sent before TLS by a TCP-passthrough reverse proxy (default: `false`) — see [OCPP security profile enforcement](#ocpp-security-profile-enforcement) |
 | `wss.rsa` / `ecdsa` | Server certificates for WSS (dual algorithm supported, paths relative to `config/` folder) |
 | `wss.caFile` | Certificate authority for client certificate validation (path relative to `config/` folder) — unrelated to `rootCaFile` below, used only for incoming client certificates (mTLS, Security Profile 3) |
 | `wss.rootCaFile` | Root certificate to troubleshoot charge point connection failures — see [Root CA — WSS server certificate troubleshooting](#root-ca--wss-server-certificate-troubleshooting) |
@@ -862,7 +865,7 @@ Alternative to the manual CA/certificate above: the app can act as a local CA an
 
    Managers can download these files since they deploy them onto the charge point. **Generating or regenerating** the certificate remains admin-only, as it issues a new private key (regeneration asks for confirmation).
 4. Default validity period is `ocpp.wss.clientCa.certValidityDays` (5 years).
-5. **Regenerating revokes the previous certificate immediately**: its fingerprint is added to `certs/clients/revoked.json` (checked on every mTLS connection, no restart needed, included in the backup archive), and the charge point's current session is closed — without ending its charging sessions. It cannot reconnect with mTLS until the new certificate is installed on it. Deleting a charge point also revokes and erases its certificate and private key. Certificates issued by a manual CA (`ocpp.wss.caFile`) are not covered by this list.
+5. **Regenerating revokes the previous certificate immediately**: its fingerprint is added to `certs/clients/revoked.json` (checked on every mTLS connection, no restart needed, included in the backup archive), and the charge point's current session is closed — without ending its charging sessions. Any connection presenting the old certificate is then refused (`401`, reason `cert_revoked`), whether enforcement is enabled or not. Note: a charge point without a password can still connect **without** a certificate as long as enforcement is disabled for its version — enable it for mTLS to really protect it. Deleting a charge point also revokes and erases its certificate and private key. Certificates issued by a manual CA (`ocpp.wss.caFile`) are not covered by this list.
 
 **For the WSS server to trust certificates issued this way**, point `ocpp.wss.caFile` at the same file as `ocpp.wss.clientCa.certFile` (or copy it), then restart the app — `caFile` remains the single mTLS trust mechanism; the issuing CA is not automatically wired into the validation chain.
 
@@ -1222,7 +1225,7 @@ For both versions, administrators can send any other command with arbitrary JSON
 On the first connection of a charge point (or after **Reinitialize** on its page), the server runs:
 
 1. `ClearCache`;
-2. `ClearChargingProfile` (only when the app manages no profile for this charge point);
+2. `ClearChargingProfile`; when the app manages profiles for this charge point, they are then sent again (`SetChargingProfile`);
 3. reading of the configuration — `GetConfiguration` (1.6, paginated if needed) or `GetBaseReport` + `NotifyReport` (2.0.1);
 4. application of the **default configuration** (*Settings → Default OCPP Configuration*): `ChangeConfiguration` keys (1.6) or `SetVariables` variables (2.0.1), except values locked (override) on this charge point;
 5. re-application of the values locked on this charge point.
@@ -1303,6 +1306,8 @@ Any connection attempt on an enforced version matching none of these profiles is
 **Prerequisite for mTLS mode**: each charge point must have a client certificate whose `CN` exactly matches its identity — see [Automatic client certificate generation](#automatic-client-certificate-generation). A single certificate shared by all charge points (generic CN) does not satisfy this condition under enforcement.
 
 **Reverse proxy (Traefik, etc.)**: with `ocpp.trustProxyProto: true`, a connection arriving as plain WS on the app with an `X-Forwarded-Proto: https` (or `wss`) header is considered secured by TLS upstream: the charge point is shown as connected over **WSS**, the logs mention `WSS (TLS terminated by proxy)` and a refusal is classified `wss_no_auth`. It has **no effect on authentication**: the password is still required. Enable it only behind a reverse proxy that sets this header (otherwise a client could forge it). **WSS+mTLS remains impossible behind a TLS-terminating reverse proxy** (the client certificate is never forwarded to the app): only the Basic Auth profiles remain usable in that case.
+
+**TCP-passthrough reverse proxy (WSS + mTLS)**: TLS reaches the app untouched, but the connection address is the proxy's. All WSS charge points then share the connection limit (10 per minute and per address) and a duplicate identity is not detected. With `ocpp.wss.proxyProtocol: true` (`CPADMIN_OCPP_WSS_PROXY_PROTOCOL=true`), the app reads the real address from the PROXY protocol header (v1 or v2) the proxy sends before TLS; it is used for the connection limit, duplicate detection, the logs and the charge point page. The proxy must send this header (Traefik: TCP `serversTransport` with `proxyProtocol`, see `docker/docker-compose.tls.yml`): a connection without the header is closed. Enable it only when the WSS port is reachable through the proxy alone (otherwise a client could announce any address).
 
 **Startup warning**: when enforcement is enabled on a version while `ocpp.wss.caFile` is empty, a warning is logged at startup — client certificates cannot be verified, so every mTLS connection would be refused (the message gives the path of the local client CA when it exists).
 

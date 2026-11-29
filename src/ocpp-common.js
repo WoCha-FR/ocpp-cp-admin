@@ -6,6 +6,7 @@ const notifications = require('./notifications');
 const { verifyClientCertMatchesIdentity, isClientCertRevoked } = require('./certAuthority');
 const { lastKnownMeterStop, parseHeartbeatInterval } = require('./txRecovery');
 const { registerPendingRemoteStart, isGeneratedTag } = require('./remoteStarts');
+const { getProxiedAddress } = require('./proxyProtocol');
 const logger = require('./logger').scope('OCPP');
 
 // ── État partagé ──
@@ -201,6 +202,9 @@ function isTlsTerminatedUpstream(handshake, config) {
 }
 
 function getClientIp(handshake, config) {
+  // Port WSS derrière un proxy en TCP passthrough : adresse annoncée par le PROXY protocol
+  const proxied = getProxiedAddress(handshake.request?.socket);
+  if (proxied) return proxied;
   if (config.webui?.trustProxy) {
     const forwarded = handshake.headers?.['x-forwarded-for'];
     if (forwarded) return forwarded.split(',')[0].trim();
@@ -261,6 +265,7 @@ function createOCPPServerBase(options = {}) {
 
     let hasClientCert = false;
     let clientCertVerified = false;
+    let clientCertRevoked = false;
     let tlsSocket = null;
     if (isWSS) {
       try {
@@ -268,11 +273,12 @@ function createOCPPServerBase(options = {}) {
         tlsSocket = socket;
         const peerCert = socket && socket.getPeerCertificate();
         hasClientCert = peerCert && peerCert.subject && Object.keys(peerCert.subject).length > 0;
+        clientCertRevoked = !!hasClientCert && isClientCertRevoked(peerCert);
         clientCertVerified =
           hasClientCert &&
           socket.authorized === true &&
           verifyClientCertMatchesIdentity(peerCert, handshake.identity) &&
-          !isClientCertRevoked(peerCert);
+          !clientCertRevoked;
         // eslint-disable-next-line no-unused-vars
       } catch (e) {
         // Pas de certificat client disponible
@@ -301,6 +307,22 @@ function createOCPPServerBase(options = {}) {
       } else {
         logger.debug(`WSS connection without authentication: ${handshake.identity}`);
       }
+    }
+
+    // Certificat client révoqué (régénéré, borne renommée, archivée ou supprimée) : refusé dans
+    // tous les cas. Sans ce contrôle, une borne sans mot de passe et sans enforcement serait
+    // acceptée par le contrôle du mot de passe malgré la révocation.
+    if (clientCertRevoked) {
+      logger.warn(
+        `Connection refused: ${handshake.identity} presented a revoked client certificate ` +
+          `(remote=${clientIp}, ${formatClientCert(describeClientCert(tlsSocket, handshake.identity))})`
+      );
+      if (checkRefusedNotifCooldown(handshake.identity, 'cert_revoked')) {
+        notifications
+          .emit('chargepoint_refused', { identity: handshake.identity, reason: 'cert_revoked' })
+          .catch(() => {});
+      }
+      return reject(401, 'Client certificate revoked');
     }
 
     // ── Enforcement des profils de sécurité OCPP (WS+Auth, WSS+Auth, WSS+mTLS) ──
@@ -1258,9 +1280,12 @@ function explainSecurityProfileRefusal({ isWSS, cert, hasPassword, caFileConfigu
 // refuse son certificat client. Nécessaire pour diagnostiquer une borne qui ne se connecte pas.
 function createTlsClientErrorHandler(log) {
   return (err, socket) => {
-    const remote = socket?.remoteAddress
-      ? `${socket.remoteAddress}:${socket.remotePort}`
-      : 'unknown';
+    const proxied = getProxiedAddress(socket);
+    const remote = proxied
+      ? `${proxied} (via ${socket.remoteAddress})`
+      : socket?.remoteAddress
+        ? `${socket.remoteAddress}:${socket.remotePort}`
+        : 'unknown';
     const reason = err.code ? `${err.code} - ${err.message}` : err.message;
     log.warn(`WSS TLS handshake failed from ${remote}: ${reason}`);
   };

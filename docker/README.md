@@ -170,6 +170,7 @@ docker compose -f docker/docker-compose.tls.yml up -d
 
 **Prerequisites:**
 - `CPADMIN_OCPP_WSS_ENABLED=true` is already set in the compose file — no manual `config.json` changes needed
+- **Real WSS charge point address (PROXY protocol)**: in TCP passthrough, the app only sees Traefik's address (connection limit shared by every WSS charge point, duplicate identities not detected). The compose file therefore has Traefik send a PROXY protocol v2 header (`configs.traefik-ocpp`, loaded with `--providers.file.filename`, and the `serversTransport=ocpp-proxy-protocol@file` label) and sets `CPADMIN_OCPP_WSS_PROXY_PROTOCOL=true`. Both go together: without the header, the app closes the WSS connection. The `configs` block with `content` requires Docker Compose 2.23 or later. The app's port 9001 must not be published (only Traefik must reach it).
 - The cert-dumpers automatically populate `./data/config/certs/` with `rsa-server.crt`, `rsa-server.key`, `ecdsa-server.crt`, `ecdsa-server.key` — no manual certificate handling required. Private keys are given to the app user (UID/GID 10001) with mode `600`. If the certificate of `CERT_DOMAIN` cannot be found, the cert-dumper logs an explicit error (expected only at the very first start, before Traefik has obtained the certificate) — otherwise the app would keep the 7-day bootstrap certificate created by `cert-init`
 - `CPADMIN_OCPP_WSS_ROOT_CA_FILE=certs/isrg-root-x1.pem` is also already set: the app ships with the Let's Encrypt root certificate (`ISRG Root X1`), so charge point WSS certificate troubleshooting downloads work out of the box (see [Root CA — WSS server certificate troubleshooting](../README.md#root-ca--wss-server-certificate-troubleshooting))
 
@@ -328,6 +329,18 @@ docker compose -f docker/docker-compose.tls-ext.yml up -d
 **Prerequisites:**
 - `CPADMIN_OCPP_WSS_ROOT_CA_FILE=certs/isrg-root-x1.pem` is already set in the compose file: the app ships with the Let's Encrypt root certificate (`ISRG Root X1`), so charge point WSS certificate troubleshooting downloads work out of the box (see [Root CA — WSS server certificate troubleshooting](../README.md#root-ca--wss-server-certificate-troubleshooting))
 
+**Real WSS charge point address (PROXY protocol, optional):** without it, the app only sees Traefik's address for WSS charge points. Define the transport in the dynamic configuration (`file` provider) of your Traefik:
+
+```yaml
+tcp:
+  serversTransports:
+    ocpp-proxy-protocol:
+      proxyProtocol:
+        version: 2
+```
+
+then uncomment, together, `CPADMIN_OCPP_WSS_PROXY_PROTOCOL=true` and the `serversTransport=ocpp-proxy-protocol@file` label in the compose file (without the header, the app closes the WSS connection).
+
 **Security Profile 3 — client certificate authentication:** see `docker-compose.tls.yml` section above, the `cert-init` service works identically.
 
 ---
@@ -402,6 +415,7 @@ Values from `config.json` can be overridden by environment variables (the JSON f
 |---|---|---|
 | `CPADMIN_WEBUI_HTTPS_ENABLED` | `webui.https.enabled` | `true` (enable native HTTPS on the web interface) |
 | `CPADMIN_OCPP_WSS_ENABLED` | `ocpp.wss.enabled` | `true` (enable native WSS on the OCPP server) |
+| `CPADMIN_OCPP_WSS_PROXY_PROTOCOL` | `ocpp.wss.proxyProtocol` | `true` (Traefik TCP-passthrough stacks: real WSS charge point address through the PROXY protocol — set in `docker-compose.tls.yml`) |
 
 ### OCPP Behavior
 

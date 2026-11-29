@@ -23,7 +23,7 @@ const {
   registerPendingRemoteStart,
   findPendingRemoteStart,
 } = require('./remoteStarts');
-const { toIsoDateTime } = require('./chargingProfiles');
+const { toIsoDateTime, pushChargingProfiles } = require('./chargingProfiles');
 const { startBlockReason } = require('./chargepointPolicy');
 
 const OCPP16_STANDARD_KEYS = [
@@ -306,9 +306,19 @@ function register16Handlers(client, loggedHandle) {
             logger.debug(`[InitSeq] ${identity} step 2/5 — ClearChargingProfile`);
             await callClient16(identity, 'ClearChargingProfile', {});
           } else {
-            logger.debug(
-              `[InitSeq] ${identity} step 2/5 — skipped (${existingProfiles.length} managed profile(s))`
+            // Borne neuve ou réinitialisée : elle n'a pas les profils gérés, on les lui renvoie.
+            // Aux reconnexions ordinaires, la borne les conserve (pas de séquence d'initialisation)
+            const pushed = await pushChargingProfiles(
+              '1.6',
+              existingProfiles,
+              (method, params) => callClient16(identity, method, params),
+              (p, status) => db.updateChargingProfileStatus(p.id, status)
             );
+            logger.info(
+              `[InitSeq] ${identity} step 2/5 — ${pushed.sent} managed profile(s) pushed ` +
+                `(${pushed.accepted} accepted, ${pushed.rejected} rejected, ${pushed.errors} error(s))`
+            );
+            if (pushed.lastError) throw pushed.lastError;
           }
         } catch (e) {
           logger.warn(`[InitSeq] ${identity} ClearChargingProfile: ${e.message}`);

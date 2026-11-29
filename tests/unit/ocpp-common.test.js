@@ -81,6 +81,12 @@ jest.mock('ocpp-rpc', () => {
 
 jest.mock('bcryptjs', () => ({ compareSync: jest.fn(() => true) }));
 
+// Adresse annoncée par le PROXY protocol (port WSS derrière Traefik en passthrough)
+const mockGetProxiedAddress = jest.fn(() => null);
+jest.mock('../../src/proxyProtocol', () => ({
+  getProxiedAddress: (...args) => mockGetProxiedAddress(...args),
+}));
+
 const ocppCommon = require('../../src/ocpp-common');
 
 beforeEach(() => {
@@ -204,6 +210,23 @@ describe('ocpp-common — getClientIp via trustProxy', () => {
       headers: { 'x-real-ip': '5.6.7.8' },
     });
     expect(accept).toHaveBeenCalledWith(expect.objectContaining({ remoteAddress: '5.6.7.8' }));
+  });
+
+  it('retourne l’adresse annoncée par le PROXY protocol, avant x-forwarded-for', () => {
+    configMock.webui = { trustProxy: true };
+    mockDb.getChargepointByIdentity.mockReturnValue(CP);
+    const socket = {};
+    mockGetProxiedAddress.mockImplementation((s) => (s === socket ? '203.0.113.7' : null));
+    const server = ocppCommon.createOCPPServerBase();
+    const accept = jest.fn();
+    server._authFn(accept, jest.fn(), {
+      identity: 'CP001',
+      remoteAddress: '172.18.0.2',
+      headers: { 'x-forwarded-for': '1.2.3.4' },
+      request: { socket },
+    });
+    mockGetProxiedAddress.mockImplementation(() => null);
+    expect(accept).toHaveBeenCalledWith(expect.objectContaining({ remoteAddress: '203.0.113.7' }));
   });
 });
 
@@ -1669,18 +1692,29 @@ describe('ocpp-common — enforcement des profils de sécurité OCPP 2.0.1', () 
       return { accept, reject };
     };
 
-    it("rejette un certificat dont l'empreinte est révoquée (mtls_invalid), CN pourtant correct", () => {
+    it("rejette un certificat dont l'empreinte est révoquée (cert_revoked), CN pourtant correct", () => {
       require('fs').writeFileSync(
         require('path').join(cfgDir, 'certs', 'clients', 'revoked.json'),
         JSON.stringify({ [FP]: { identity: 'CP201-MTLS-REV', reason: 'regenerated' } })
       );
       const { accept, reject } = connect(socketWith(FP));
-      expect(reject).toHaveBeenCalledWith(401, 'OCPP 2.0.1 security profile not met');
+      expect(reject).toHaveBeenCalledWith(401, 'Client certificate revoked');
       expect(accept).not.toHaveBeenCalled();
       expect(mockNotifications.emit).toHaveBeenCalledWith(
         'chargepoint_refused',
-        expect.objectContaining({ identity: 'CP201-MTLS-REV', reason: 'mtls_invalid' })
+        expect.objectContaining({ identity: 'CP201-MTLS-REV', reason: 'cert_revoked' })
       );
+    });
+
+    it('rejette aussi un certificat révoqué sans enforcement, borne sans mot de passe', () => {
+      configMock.ocpp.v201.enforceSecurityProfile = false;
+      require('fs').writeFileSync(
+        require('path').join(cfgDir, 'certs', 'clients', 'revoked.json'),
+        JSON.stringify({ [FP]: { identity: 'CP201-MTLS-REV', reason: 'regenerated' } })
+      );
+      const { accept, reject } = connect(socketWith(FP));
+      expect(reject).toHaveBeenCalledWith(401, 'Client certificate revoked');
+      expect(accept).not.toHaveBeenCalled();
     });
 
     it('accepte le nouveau certificat (autre empreinte) de la même borne', () => {

@@ -106,6 +106,7 @@ const ENV_OVERRIDES = [
   },
   { env: 'CPADMIN_OCPP_TRUST_PROXY_PROTO', path: ['ocpp', 'trustProxyProto'] },
   { env: 'CPADMIN_OCPP_WSS_ENABLED', path: ['ocpp', 'wss', 'enabled'] },
+  { env: 'CPADMIN_OCPP_WSS_PROXY_PROTOCOL', path: ['ocpp', 'wss', 'proxyProtocol'] },
   // ── Rétention des données (durées en jours, 0 = jamais) ──
   { env: 'CPADMIN_RETENTION_ENABLED', path: ['retention', 'enabled'] },
   { env: 'CPADMIN_RETENTION_OCPP_MESSAGES_DAYS', path: ['retention', 'ocppMessagesDays'] },
@@ -319,6 +320,13 @@ const CONFIG_FIELDS = [
   { key: 'ocpp.wss.wssPort', section: 'ocpp', type: 'number', required: false, sensitive: false },
   {
     key: 'ocpp.wss.strictClientCert',
+    section: 'ocpp',
+    type: 'boolean',
+    required: false,
+    sensitive: false,
+  },
+  {
+    key: 'ocpp.wss.proxyProtocol',
     section: 'ocpp',
     type: 'boolean',
     required: false,

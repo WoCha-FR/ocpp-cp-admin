@@ -32,6 +32,7 @@ const mockDb = {
   getEnabledInitialChargepointVariables: jest.fn(() => []),
   getChargepointOverrideVariables: jest.fn(() => []),
   getChargingProfiles: jest.fn(() => []),
+  updateChargingProfileStatus: jest.fn(),
   markChargepointInitialized: jest.fn(),
   upsertChargepointVariable: jest.fn(),
   updateChargepointFeatures201: jest.fn(),
@@ -2063,11 +2064,22 @@ describe('ocpp-server-201 — BootNotification init sequence', () => {
     expect(client.call).toHaveBeenCalledWith('ClearChargingProfile', {});
   });
 
-  it('saute ClearChargingProfile quand des profils gérés existent', async () => {
-    mockDb.getChargingProfiles.mockReturnValue([{ id: 1 }]);
+  it('renvoie les profils gérés quand il y en a (borne neuve ou réinitialisée)', async () => {
+    mockDb.getChargingProfiles.mockReturnValue([{ id: 1, profile_id: 10, connector_id: 0, stack_level: 0, profile_purpose: 'ChargePointMaxProfile', profile_kind: 'Absolute', schedule_json: JSON.stringify({ chargingRateUnit: 'W', chargingSchedulePeriod: [{ startPeriod: 0, limit: 4000 }] }) }]);
+    client.call.mockImplementation(async (method) =>
+      method === 'SetChargingProfile' ? { status: 'Accepted' } : {}
+    );
     client._handlers['BootNotification']({ chargingStation: { vendorName: 'X' } });
-    await new Promise((resolve) => setImmediate(resolve));
-    expect(client.call).not.toHaveBeenCalledWith('ClearChargingProfile', expect.anything());
+    for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+    expect(client.call).toHaveBeenCalledWith('ClearChargingProfile', {});
+    expect(client.call).toHaveBeenCalledWith('SetChargingProfile', {
+      evseId: 0,
+      chargingProfile: expect.objectContaining({
+        id: 10,
+        chargingProfilePurpose: 'ChargingStationMaxProfile',
+      }),
+    });
+    expect(mockDb.updateChargingProfileStatus).toHaveBeenCalledWith(1, 'Accepted');
   });
 
   it('envoie GetBaseReport', async () => {

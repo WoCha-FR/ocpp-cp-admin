@@ -99,7 +99,9 @@ describe('Lot B — conformité OCPP : régressions routes', () => {
 
   it('« tout renvoyer » réutilise la même construction (une seule logique 1.6 / 2.0.1)', () => {
     const route = routeBlock("'/chargepoints/:id/charging-profiles/push-all'", "'/chargepoints/:id/charging-profiles/composite-schedule'");
-    expect(route).toMatch(/buildSetChargingProfileParams\(/);
+    // Logique partagée avec la séquence d'initialisation (chargingProfiles.pushChargingProfiles,
+    // qui construit chaque SetChargingProfile avec buildSetChargingProfileParams)
+    expect(route).toMatch(/pushChargingProfiles\(/);
     expect(route).not.toMatch(/csChargingProfiles/);
   });
 

@@ -46,6 +46,7 @@ const {
   mapPurpose,
   normalizeProfileInput,
   buildSetChargingProfileParams,
+  pushChargingProfiles,
 } = require('./chargingProfiles');
 const { buildTransactionsCsv, buildReimbursementCsv, csvCell } = require('./transactionsCsv');
 const logger = require('./logger').scope('AUTH');
@@ -1468,44 +1469,21 @@ router.post(
     const client = getConnectedClients().get(cp.identity);
     if (!client) return res.status(400).json({ error: 'ERR_CHARGEPOINT_OFFLINE' });
 
-    const profiles = db.getChargingProfiles(cp.id);
-
+    let result;
     try {
-      await callClient(cp.identity, 'ClearChargingProfile', {});
+      result = await pushChargingProfiles(
+        cp.ocpp_version === '2.0.1' ? '2.0.1' : '1.6',
+        db.getChargingProfiles(cp.id),
+        (method, params) => callClient(cp.identity, method, params),
+        (p, status) => db.updateChargingProfileStatus(p.id, status)
+      );
     } catch (e) {
       return errorResponse(res, 500, e.message);
     }
-
-    let accepted = 0,
-      rejected = 0,
-      errors = 0;
-    for (const p of profiles) {
-      let schedule;
-      try {
-        schedule = JSON.parse(p.schedule_json);
-      } catch {
-        schedule = {};
-      }
-
-      try {
-        const result = await callClient(
-          cp.identity,
-          'SetChargingProfile',
-          buildSetChargingProfileParams(cp.ocpp_version === '2.0.1' ? '2.0.1' : '1.6', {
-            ...p,
-            schedule,
-          })
-        );
-        const status = result?.status ?? 'Rejected';
-        db.updateChargingProfileStatus(p.id, status);
-        status === 'Accepted' ? accepted++ : rejected++;
-      } catch {
-        errors++;
-      }
-    }
+    const { sent, accepted, rejected, errors } = result;
 
     broadcast('charging_profile_updated', { chargepoint_id: cp.id }, cp.site_id ?? null);
-    res.json({ sent: profiles.length, accepted, rejected, errors });
+    res.json({ sent, accepted, rejected, errors });
   }
 );
 

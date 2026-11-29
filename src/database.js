@@ -2911,6 +2911,12 @@ function authorizeIdTag(idTag, siteId, tokenType) {
   }
   const tag = getIdTagByTag(idTag, siteId);
   if (!tag) {
+    // Badge limité à un autre site : refusé avec un motif exact pour l'admin. Sa fiche n'est pas
+    // renvoyée (pas d'expiration d'un autre site transmise à la borne)
+    const elsewhere = db
+      .prepare('SELECT 1 FROM id_tags WHERE id_tag = ? AND site_id IS NOT NULL LIMIT 1')
+      .get(idTag);
+    if (elsewhere) return { status: 'Blocked', reason: 'wrong_site', tag: null };
     return { status: 'Invalid', reason: 'unknown_tag', tag: null };
   }
   if (tokenType && tag.token_type && tag.token_type !== tokenType) {
@@ -2924,10 +2930,6 @@ function authorizeIdTag(idTag, siteId, tokenType) {
     if (expiry < new Date()) {
       return { status: 'Expired', reason: 'expired_tag', tag };
     }
-  }
-  // Vérifier le site : si site_id est défini sur le tag, il doit correspondre
-  if (tag.site_id && tag.site_id !== siteId) {
-    return { status: 'Blocked', reason: 'wrong_site', tag };
   }
   // Compte du titulaire désactivé : ses badges sont suspendus
   if (tag.user_id) {

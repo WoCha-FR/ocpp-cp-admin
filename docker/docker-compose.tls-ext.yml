@@ -65,6 +65,9 @@ services:
       # ── Activation des fonctionnalités ──────────────────────
       # TLS OCPP géré par l'app (TCP passthrough Traefik)
       - CPADMIN_OCPP_WSS_ENABLED=true
+      # Adresse réelle des bornes WSS (PROXY protocol) : à activer avec le label serversTransport
+      # ci-dessous, une fois le transport défini dans votre Traefik (voir README Docker)
+      # - CPADMIN_OCPP_WSS_PROXY_PROTOCOL=true
       # Certificat racine ISRG Root X1 fourni avec l'image (Let's Encrypt) — active le
       # téléchargement du root CA (fiche borne) et son injection dans la chaîne WSS servie
       - CPADMIN_OCPP_WSS_ROOT_CA_FILE=certs/isrg-root-x1.pem
@@ -159,6 +162,9 @@ services:
       - "traefik.tcp.routers.ocpp-wss.tls.passthrough=true"
       - "traefik.tcp.routers.ocpp-wss.service=ocpp-wss"
       - "traefik.tcp.services.ocpp-wss.loadbalancer.server.port=9001"
+      # PROXY protocol v2 vers l'app — transport à définir dans la configuration dynamique
+      # (fournisseur file) de votre Traefik, voir README Docker
+      # - "traefik.tcp.services.ocpp-wss.loadbalancer.serversTransport=ocpp-proxy-protocol@file"
 
   # ── Extraction des certificats Traefik → config/certs/ ─────
   # Surveille acme.json et copie les certs dès qu'ils sont émis ou renouvelés.

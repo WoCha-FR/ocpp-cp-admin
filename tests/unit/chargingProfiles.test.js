@@ -5,6 +5,7 @@ const {
   toIsoDateTime,
   normalizeProfileInput,
   buildSetChargingProfileParams,
+  pushChargingProfiles,
 } = require('../../src/chargingProfiles');
 
 const NOW = new Date('2026-11-22T15:42:10.500Z');
@@ -185,5 +186,47 @@ describe('chargingProfiles — buildSetChargingProfileParams', () => {
     const r = row();
     delete r.schedule.startSchedule;
     expect(buildSetChargingProfileParams('1.6', r).csChargingProfiles.chargingSchedule.startSchedule).toBeUndefined();
+  });
+});
+
+describe('pushChargingProfiles', () => {
+  const profile = (id, over = {}) => ({
+    id,
+    profile_id: 100 + id,
+    connector_id: 0,
+    stack_level: 0,
+    profile_purpose: 'ChargePointMaxProfile',
+    profile_kind: 'Absolute',
+    schedule_json: JSON.stringify({ chargingRateUnit: 'W', chargingSchedulePeriod: [{ startPeriod: 0, limit: 4000 }] }),
+    ...over,
+  });
+
+  it('efface puis renvoie chaque profil et rapporte les statuts', async () => {
+    const statuses = { 101: 'Accepted', 102: 'Rejected' };
+    const call = jest.fn(async (method, params) =>
+      method === 'SetChargingProfile' ? { status: statuses[params.csChargingProfiles.chargingProfileId] } : {}
+    );
+    const onStatus = jest.fn();
+    const result = await pushChargingProfiles('1.6', [profile(1), profile(2)], call, onStatus);
+    expect(call.mock.calls[0]).toEqual(['ClearChargingProfile', {}]);
+    expect(call).toHaveBeenCalledTimes(3);
+    expect(onStatus).toHaveBeenCalledWith(expect.objectContaining({ id: 1 }), 'Accepted');
+    expect(onStatus).toHaveBeenCalledWith(expect.objectContaining({ id: 2 }), 'Rejected');
+    expect(result).toEqual({ sent: 2, accepted: 1, rejected: 1, errors: 0, lastError: null });
+  });
+
+  it('compte une erreur d’envoi et la garde ; propage l’échec de ClearChargingProfile', async () => {
+    const boom = new Error('socket not open');
+    const call = jest.fn(async (method) => {
+      if (method === 'SetChargingProfile') throw boom;
+      return {};
+    });
+    const result = await pushChargingProfiles('2.0.1', [profile(1, { schedule_json: 'pas du json' })], call);
+    expect(result).toMatchObject({ sent: 1, errors: 1, lastError: boom });
+    await expect(
+      pushChargingProfiles('1.6', [], async () => {
+        throw boom;
+      })
+    ).rejects.toBe(boom);
   });
 });

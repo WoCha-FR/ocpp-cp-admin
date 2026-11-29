@@ -130,7 +130,48 @@ function buildSetChargingProfileParams(version, p) {
   };
 }
 
+/**
+ * Efface les profils de la borne puis lui renvoie ceux gérés par l'application (bouton
+ * « Réinitialiser et réappliquer », séquence d'initialisation d'une borne neuve).
+ * @param {string} version   '1.6' | '2.0.1'
+ * @param {object[]} profiles lignes de db.getChargingProfiles (schedule_json)
+ * @param {(method: string, params: object) => Promise<object>} call  envoi OCPP à la borne
+ * @param {(profile: object, status: string) => void} onStatus  statut renvoyé par la borne
+ * @returns {Promise<{sent, accepted, rejected, errors, lastError}>} l'échec de
+ *   ClearChargingProfile est propagé ; celui d'un SetChargingProfile est compté (lastError)
+ */
+async function pushChargingProfiles(version, profiles, call, onStatus = () => {}) {
+  await call('ClearChargingProfile', {});
+  let accepted = 0;
+  let rejected = 0;
+  let errors = 0;
+  let lastError = null;
+  for (const p of profiles) {
+    let schedule;
+    try {
+      schedule = JSON.parse(p.schedule_json);
+    } catch {
+      schedule = {};
+    }
+    try {
+      const result = await call(
+        'SetChargingProfile',
+        buildSetChargingProfileParams(version, { ...p, schedule })
+      );
+      const status = result?.status ?? 'Rejected';
+      onStatus(p, status);
+      if (status === 'Accepted') accepted++;
+      else rejected++;
+    } catch (e) {
+      errors++;
+      lastError = e;
+    }
+  }
+  return { sent: profiles.length, accepted, rejected, errors, lastError };
+}
+
 module.exports = {
+  pushChargingProfiles,
   mapPurpose,
   toIsoDateTime,
   normalizeProfileInput,

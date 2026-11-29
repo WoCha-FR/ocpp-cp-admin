@@ -41,6 +41,7 @@
         "keyFile": "certs/ecdsa-server.key"
       },
       "strictClientCert": false,
+      "proxyProtocol": false,
       "rootCaFile": "",
       "caFile": "",
       "clientCa": {

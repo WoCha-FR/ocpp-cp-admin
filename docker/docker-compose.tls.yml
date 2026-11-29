@@ -8,6 +8,8 @@ services:
     command:
       - "--providers.docker=true"
       - "--providers.docker.exposedbydefault=false"
+      # Configuration dynamique : transport TCP avec PROXY protocol (voir configs en bas)
+      - "--providers.file.filename=/etc/traefik/dynamic/ocpp.yml"
       # ── HTTP / HTTPS entrypoints ──
       - "--entrypoints.web.address=:80"
       - "--entrypoints.websecure.address=:443"
@@ -29,6 +31,9 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - ./data/letsencrypt:/letsencrypt
+    configs:
+      - source: traefik-ocpp
+        target: /etc/traefik/dynamic/ocpp.yml
 
   # ── Application OCPP CP Admin ──────────────────────────────
   ocpp-cp-admin:
@@ -78,6 +83,10 @@ services:
       # ── Activation des fonctionnalités ──────────────────────
       # TLS OCPP géré par l'app (TCP passthrough Traefik)
       - CPADMIN_OCPP_WSS_ENABLED=true
+      # Adresse réelle des bornes WSS lue dans l'en-tête PROXY protocol envoyé par Traefik
+      # (sinon toutes les bornes WSS auraient l'adresse de Traefik). À garder avec le label
+      # serversTransport ci-dessous : l'un sans l'autre, les connexions WSS sont coupées
+      - CPADMIN_OCPP_WSS_PROXY_PROTOCOL=true
       # Certificat racine ISRG Root X1 fourni avec l'image (Let's Encrypt) — active le
       # téléchargement du root CA (fiche borne) et son injection dans la chaîne WSS servie
       - CPADMIN_OCPP_WSS_ROOT_CA_FILE=certs/isrg-root-x1.pem
@@ -170,6 +179,8 @@ services:
       - "traefik.tcp.routers.ocpp-wss.tls.passthrough=true"
       - "traefik.tcp.routers.ocpp-wss.service=ocpp-wss"
       - "traefik.tcp.services.ocpp-wss.loadbalancer.server.port=9001"
+      # PROXY protocol v2 vers l'app (transport défini dans configs/traefik-ocpp)
+      - "traefik.tcp.services.ocpp-wss.loadbalancer.serversTransport=ocpp-proxy-protocol@file"
 
   # ── Extraction des certificats Traefik → config/certs/ ─────
   # Surveille acme.json et copie les certs dès qu'ils sont émis ou renouvelés.
@@ -360,3 +371,14 @@ services:
       - ./data/ftp:/ftp/ocpp
     labels:
       - "traefik.enable=false"
+
+# ── Configuration dynamique de Traefik (Docker Compose 2.23 ou plus récent) ──
+# Transport TCP qui annonce à l'application l'adresse réelle de chaque borne (PROXY protocol v2)
+configs:
+  traefik-ocpp:
+    content: |
+      tcp:
+        serversTransports:
+          ocpp-proxy-protocol:
+            proxyProtocol:
+              version: 2

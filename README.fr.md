@@ -106,7 +106,7 @@ OCPP CP Admin permet de superviser et piloter une infrastructure de recharge pou
 - Planification périodique (hebdomadaire) ou relative avec puissance configurable par plage horaire
 - Les profils absolus et récurrents sont ancrés par un « départ du calendrier » (`startSchedule`, facultatif) : laissé vide, un profil absolu démarre à son début de validité (ou maintenant) et un profil récurrent à minuit UTC du jour ; les débuts de période sont des secondes depuis cette origine. Les profils de limite maximale s'appliquent à la borne entière (connecteur 0)
 - Effacement ciblé ou global des profils via `ClearChargingProfile`
-- Synchronisation à la reconnexion de la borne : les profils existants sont ré-appliqués automatiquement
+- Profils gérés renvoyés à l'initialisation de la borne (première connexion, **Réinitialiser**, changement d'identifiant) ; ensuite, la borne les conserve, y compris à ses reconnexions et redémarrages. Le bouton **Réinitialiser et réappliquer** efface les profils de la borne et lui renvoie ceux enregistrés
 
 ### Réservations de connecteurs
 - Réservation d'un connecteur (1.6) ou d'un EVSE (2.0.1) pour un badge RFID donné via `ReserveNow`
@@ -373,6 +373,7 @@ Les valeurs de `config.json` peuvent être surchargées par variables d'environn
 |---|---|---|
 | `CPADMIN_WEBUI_HTTPS_ENABLED` | `webui.https.enabled` | `true` (activer le HTTPS natif sur l'interface web) |
 | `CPADMIN_OCPP_WSS_ENABLED` | `ocpp.wss.enabled` | `true` (activer le WSS natif sur le serveur OCPP) |
+| `CPADMIN_OCPP_WSS_PROXY_PROTOCOL` | `ocpp.wss.proxyProtocol` | `true` (WSS derrière Traefik en TCP passthrough : adresse réelle des bornes) |
 
 ### Comportement OCPP
 
@@ -534,6 +535,7 @@ Les champs obligatoires sont validés avant l'enregistrement. L'application red�
     "enabled": false,
     "wssPort": 9001,
     "strictClientCert": false,
+    "proxyProtocol": false,
     "ocppWsUrl": "wss://ws.cpadmin.local:9001",
     "rsa": { "certFile": "...", "keyFile": "..." },
     "ecdsa": { "certFile": "...", "keyFile": "..." },
@@ -565,6 +567,7 @@ Les champs obligatoires sont validés avant l'enregistrement. L'application red�
 | `v201.enforceSecurityProfile` | Rejeter les connexions OCPP 2.0.1 qui ne respectent aucun des 3 profils de sécurité reconnus par le spec (défaut : `false`) — voir [Enforcement des profils de sécurité OCPP](#enforcement-des-profils-de-sécurité-ocpp) |
 | `wss.enabled` | Activer le WebSocket Secure (TLS) |
 | `wss.strictClientCert` | Exiger un certificat client valide |
+| `wss.proxyProtocol` | Lire l'adresse réelle des bornes dans l'en-tête PROXY protocol (v1 ou v2) envoyé avant le TLS par un reverse proxy en TCP passthrough (défaut : `false`) — voir [Enforcement des profils de sécurité OCPP](#enforcement-des-profils-de-sécurité-ocpp) |
 | `wss.rsa` / `ecdsa` | Certificats serveur pour WSS (double algorithme supporté, chemins relatifs au dossier `config/`) |
 | `wss.caFile` | Autorité de certification pour la validation des certificats clients (chemin relatif au dossier `config/`) — sans rapport avec `rootCaFile` ci-dessous, utilisé uniquement pour les certificats clients entrants (mTLS, Security Profile 3) |
 | `wss.rootCaFile` | Certificat racine pour dépanner les échecs de connexion des bornes — voir [Root CA — dépannage du certificat serveur WSS](#root-ca--dépannage-du-certificat-serveur-wss) |
@@ -856,7 +859,7 @@ Alternative à la CA/certificat manuel ci-dessus : l'application peut jouer le r
 
    Les gestionnaires peuvent télécharger ces fichiers puisqu'ils les déploient sur la borne. **Générer ou régénérer** le certificat reste réservé à l'admin, car cela émet une nouvelle clé privée (la régénération demande une confirmation).
 4. La durée de validité par défaut est `ocpp.wss.clientCa.certValidityDays` (5 ans).
-5. **Régénérer révoque immédiatement l'ancien certificat** : son empreinte est ajoutée à `certs/clients/revoked.json` (consultée à chaque connexion mTLS, sans redémarrage, incluse dans l'archive de sauvegarde) et la session en cours de la borne est coupée — sans terminer ses sessions de charge. Elle ne peut plus se reconnecter en mTLS tant que le nouveau certificat n'y est pas installé. Supprimer une borne révoque aussi son certificat et efface sa clé privée. Les certificats émis par une CA manuelle (`ocpp.wss.caFile`) ne sont pas concernés par cette liste.
+5. **Régénérer révoque immédiatement l'ancien certificat** : son empreinte est ajoutée à `certs/clients/revoked.json` (consultée à chaque connexion mTLS, sans redémarrage, incluse dans l'archive de sauvegarde) et la session en cours de la borne est coupée — sans terminer ses sessions de charge. Toute connexion qui présente l'ancien certificat est ensuite refusée (`401`, raison `cert_revoked`), que l'enforcement soit activé ou non. Attention : une borne sans mot de passe peut encore se connecter **sans** certificat tant que l'enforcement de sa version n'est pas activé — activez-le pour que le mTLS protège réellement. Supprimer une borne révoque aussi son certificat et efface sa clé privée. Les certificats émis par une CA manuelle (`ocpp.wss.caFile`) ne sont pas concernés par cette liste.
 
 **Pour que le serveur WSS fasse confiance aux certificats ainsi émis**, pointez `ocpp.wss.caFile` vers le même fichier que `ocpp.wss.clientCa.certFile` (ou copiez-le), puis redémarrez l'application — `caFile` reste le seul mécanisme de confiance mTLS, la CA de génération n'est pas injectée automatiquement dans la chaîne de validation.
 
@@ -1216,7 +1219,7 @@ Pour les deux versions, les administrateurs peuvent envoyer toute autre commande
 À la première connexion d'une borne (ou après **Réinitialiser** sur sa fiche), le serveur exécute :
 
 1. `ClearCache` ;
-2. `ClearChargingProfile` (seulement si l'application ne gère aucun profil pour cette borne) ;
+2. `ClearChargingProfile` ; si l'application gère des profils pour cette borne, ils lui sont ensuite renvoyés (`SetChargingProfile`) ;
 3. la lecture de la configuration — `GetConfiguration` (1.6, paginé si besoin) ou `GetBaseReport` + `NotifyReport` (2.0.1) ;
 4. l'application de la **configuration par défaut** (*Paramètres → Configuration OCPP par défaut*) : clés `ChangeConfiguration` (1.6) ou variables `SetVariables` (2.0.1), sauf les valeurs verrouillées (override) sur cette borne ;
 5. la ré-application des valeurs verrouillées sur cette borne.
@@ -1297,6 +1300,8 @@ Toute tentative de connexion sur une version soumise à l'enforcement qui ne cor
 **Prérequis pour le mode mTLS** : chaque borne doit posséder un certificat client dont le `CN` correspond exactement à son identité — voir [Génération automatique de certificats clients](#génération-automatique-de-certificats-clients). Un certificat unique partagé par toutes les bornes (CN générique) ne satisfait pas cette condition sous enforcement.
 
 **Reverse proxy (Traefik, etc.)** : avec `ocpp.trustProxyProto: true`, une connexion arrivant en WS clair sur l'application avec l'en-tête `X-Forwarded-Proto: https` (ou `wss`) est considérée comme sécurisée par TLS en amont : la borne est affichée connectée en **WSS**, les logs indiquent `WSS (TLS terminated by proxy)` et un refus est classé `wss_no_auth`. Cela **n'a aucun effet sur l'authentification** : le mot de passe reste exigé. À n'activer que derrière un reverse proxy qui pose cet en-tête (sinon un client pourrait le falsifier). **Le mode WSS+mTLS reste impossible derrière un reverse proxy qui termine le TLS** (le certificat client n'est pas transmis à l'application) : seuls les profils Basic Auth restent utilisables dans ce cas.
+
+**Reverse proxy en TCP passthrough (WSS + mTLS)** : le TLS arrive intact sur l'application, mais l'adresse de la connexion est celle du proxy. Toutes les bornes WSS partagent alors la limite de connexions (10 par minute et par adresse) et une identité en double n'est pas détectée. Avec `ocpp.wss.proxyProtocol: true` (`CPADMIN_OCPP_WSS_PROXY_PROTOCOL=true`), l'application lit l'adresse réelle dans l'en-tête PROXY protocol (v1 ou v2) que le proxy envoie avant le TLS ; elle sert à la limite de connexions, à la détection des doublons, aux journaux et à la fiche de la borne. Le proxy doit envoyer cet en-tête (Traefik : `serversTransport` TCP avec `proxyProtocol`, voir `docker/docker-compose.tls.yml`) : une connexion sans en-tête est coupée. À n'activer que si le port WSS n'est joignable que par le proxy (sinon un client pourrait annoncer l'adresse de son choix).
 
 **Avertissement au démarrage** : quand l'enforcement est activé sur une version alors que `ocpp.wss.caFile` est vide, un avertissement est logué au démarrage — les certificats clients ne peuvent pas être vérifiés, toute connexion mTLS serait donc refusée (le message indique le chemin de la CA client locale quand elle existe).
 

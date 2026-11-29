@@ -31,6 +31,7 @@ const mockDb = {
   getChargepointConfigByKey: jest.fn(),
   getChargepointOverrideConfigs: jest.fn(() => []),
   getChargingProfiles: jest.fn(() => []),
+  updateChargingProfileStatus: jest.fn(),
   activateReservationByConnector: jest.fn(),
   expireActiveReservationByConnector: jest.fn(),
   fulfillInUseReservationByConnector: jest.fn(),
@@ -219,18 +220,28 @@ describe('ocpp-server-16 — BootNotification', () => {
     expect(mockDb.upsertChargepointConfig).toHaveBeenCalledWith(1, 'HeartbeatInterval', '60', false);
   });
 
-  it('skips ClearChargingProfile when chargepoint has managed profiles in DB', async () => {
-    mockDb.getChargingProfiles.mockReturnValue([{ id: 1, profile_id: 10 }]);
+  it('pushes the managed profiles when the chargepoint has some in DB (new or reset chargepoint)', async () => {
+    mockDb.getChargingProfiles.mockReturnValue([{ id: 1, profile_id: 10, connector_id: 0, stack_level: 0, profile_purpose: 'ChargePointMaxProfile', profile_kind: 'Absolute', schedule_json: JSON.stringify({ chargingRateUnit: 'W', chargingSchedulePeriod: [{ startPeriod: 0, limit: 4000 }] }) }]);
 
     client.call
-      .mockResolvedValueOnce({})  // ClearCache
-      .mockResolvedValueOnce({});  // GetConfiguration {} (no ClearChargingProfile slot)
+      .mockResolvedValueOnce({}) // ClearCache
+      .mockResolvedValueOnce({}) // ClearChargingProfile
+      .mockResolvedValueOnce({ status: 'Accepted' }) // SetChargingProfile
+      .mockResolvedValueOnce({}); // GetConfiguration {}
 
     mockConnectedClients.set('CP001', client);
     client._handlers['BootNotification']({ chargePointVendor: 'X' });
-    await new Promise((resolve) => setImmediate(resolve));
+    for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
 
-    expect(client.call).not.toHaveBeenCalledWith('ClearChargingProfile', expect.anything());
+    expect(client.call).toHaveBeenCalledWith('ClearChargingProfile', {});
+    expect(client.call).toHaveBeenCalledWith('SetChargingProfile', {
+      connectorId: 0,
+      csChargingProfiles: expect.objectContaining({
+        chargingProfileId: 10,
+        chargingProfilePurpose: 'ChargePointMaxProfile',
+      }),
+    });
+    expect(mockDb.updateChargingProfileStatus).toHaveBeenCalledWith(1, 'Accepted');
     expect(client.call).toHaveBeenCalledWith('GetConfiguration', {});
   });
 

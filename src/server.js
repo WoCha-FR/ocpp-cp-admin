@@ -1,6 +1,7 @@
 const crypto = require('crypto');
 const http = require('http');
 const https = require('https');
+const net = require('net');
 const fs = require('fs');
 const express = require('express');
 const { marked } = require('marked');
@@ -15,6 +16,7 @@ const logger = require('./logger').scope('CPADM');
 const { getConfig, getConfigDir } = require('./config');
 const db = require('./database');
 const passport = require('./auth');
+const { attachProxyProtocol } = require('./proxyProtocol');
 const {
   createOCPPServerBase,
   setBroadcast,
@@ -657,6 +659,9 @@ if (ocppProtocols.length === 0) {
 const ocppServer = createOCPPServerBase({ protocols: ocppProtocols });
 let ocppWssServer = null;
 let ocppHttpsServer = null;
+// ocpp.wss.proxyProtocol : le reverse proxy (Traefik en TCP passthrough) annonce l'adresse réelle
+// de la borne par un en-tête PROXY protocol, lu avant le TLS (voir proxyProtocol.js)
+let ocppProxyServer = null;
 
 async function start() {
   // Démarrer le serveur OCPP WS (toujours actif)
@@ -671,10 +676,17 @@ async function start() {
     ocppHttpsServer.on('upgrade', ocppWssServer.handleUpgrade);
     ocppHttpsServer.on('tlsClientError', createTlsClientErrorHandler(logOCPP));
     await new Promise((resolve, reject) => {
-      ocppHttpsServer.once('error', reject);
-      ocppHttpsServer.listen(OCPP_WSS_PORT, OCPP_HOST, () => {
+      const listener =
+        config.ocpp.wss.proxyProtocol === true ? net.createServer() : ocppHttpsServer;
+      if (listener !== ocppHttpsServer) {
+        ocppProxyServer = listener;
+        attachProxyProtocol(ocppProxyServer, ocppHttpsServer, { log: logOCPP });
+      }
+      listener.once('error', reject);
+      listener.listen(OCPP_WSS_PORT, OCPP_HOST, () => {
         logOCPP.info(
-          `OCPP WSS server listening on wss://${OCPP_HOST}:${OCPP_WSS_PORT} [${ocppProtocols.join(', ') || 'none'}]`
+          `OCPP WSS server listening on wss://${OCPP_HOST}:${OCPP_WSS_PORT} [${ocppProtocols.join(', ') || 'none'}]` +
+            (ocppProxyServer ? ' (PROXY protocol required)' : '')
         );
         resolve();
       });
@@ -754,6 +766,9 @@ async function gracefulShutdown(signal) {
     await ocppServer.close();
     // 3. Fermer le serveur OCPP WSS (si actif)
     if (ocppWssServer) await ocppWssServer.close();
+    if (ocppProxyServer) {
+      await new Promise((resolve) => ocppProxyServer.close(resolve));
+    }
     if (ocppHttpsServer) {
       await new Promise((resolve) => ocppHttpsServer.close(resolve));
     }

@@ -2518,6 +2518,18 @@ describe('database — badges et autorisation (lot 2)', () => {
     expect(db.authorizeIdTag('LOT2GLOBAL', siteA).status).toBe('Accepted');
   });
 
+  it('authorizeIdTag : badge limité à un autre site → wrong_site, sans sa fiche', () => {
+    expect(db.authorizeIdTag('LOT2SITEB', siteA)).toEqual({
+      status: 'Blocked',
+      reason: 'wrong_site',
+      tag: null,
+    });
+    expect(db.authorizeIdTag('LOT2NOWHERE', siteA)).toMatchObject({
+      status: 'Invalid',
+      reason: 'unknown_tag',
+    });
+  });
+
   it('authorizeIdTag : compte désactivé → badges suspendus', () => {
     db.getDb().prepare("UPDATE users SET disabled_at = datetime('now') WHERE id = ?").run(worker);
     expect(db.authorizeIdTag('LOT2GLOBAL', siteA)).toMatchObject({

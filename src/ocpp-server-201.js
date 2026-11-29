@@ -23,7 +23,7 @@ const {
   registerPendingRemoteStart,
   findPendingRemoteStart,
 } = require('./remoteStarts');
-const { toIsoDateTime } = require('./chargingProfiles');
+const { toIsoDateTime, pushChargingProfiles } = require('./chargingProfiles');
 const { buildSetVariableData } = require('./ocppVariables');
 const { startBlockReason } = require('./chargepointPolicy');
 
@@ -400,7 +400,7 @@ function register201Handlers(client, loggedHandle) {
           }
         }
 
-        // Step 2/4 — ClearChargingProfile (si aucun profil géré)
+        // Step 2/5 — ClearChargingProfile, ou renvoi des profils gérés
         if (isSuperseded()) return;
         try {
           const existingProfiles = db.getChargingProfiles(cpSnap.id);
@@ -408,9 +408,19 @@ function register201Handlers(client, loggedHandle) {
             logger.debug(`[InitSeq201] ${identity} step 2/5 — ClearChargingProfile`);
             await callClient201(identity, 'ClearChargingProfile', {});
           } else {
-            logger.debug(
-              `[InitSeq201] ${identity} step 2/5 — skipped (${existingProfiles.length} profil(s) géré(s))`
+            // Borne neuve ou réinitialisée : elle n'a pas les profils gérés, on les lui renvoie.
+            // Aux reconnexions ordinaires, la borne les conserve (pas de séquence d'initialisation)
+            const pushed = await pushChargingProfiles(
+              '2.0.1',
+              existingProfiles,
+              (method, params) => callClient201(identity, method, params),
+              (p, status) => db.updateChargingProfileStatus(p.id, status)
             );
+            logger.info(
+              `[InitSeq201] ${identity} step 2/5 — ${pushed.sent} profil(s) géré(s) renvoyé(s) ` +
+                `(${pushed.accepted} accepté(s), ${pushed.rejected} refusé(s), ${pushed.errors} erreur(s))`
+            );
+            if (pushed.lastError) throw pushed.lastError;
           }
         } catch (e) {
           logger.warn(`[InitSeq201] ${identity} ClearChargingProfile: ${e.message}`);
