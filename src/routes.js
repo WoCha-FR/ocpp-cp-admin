@@ -6,7 +6,7 @@ const express = require('express');
 const crypto = require('crypto');
 const { checkSchema, validationResult, matchedData } = require('express-validator');
 
-const { rateLimit, ipKeyGenerator } = require('express-rate-limit');
+const { createRateLimiters } = require('./rateLimits');
 const passport = require('passport');
 const db = require('./database');
 const {
@@ -55,27 +55,10 @@ const router = express.Router();
 const config = getConfig();
 const googleAuthEnabled = config.auth?.google?.enabled === true;
 
-// ── Rate limiters ──
-// Global : 100 requêtes / minute par IP pour toute l'API
-const apiLimiter = rateLimit({
-  windowMs: 60 * 1000,
-  max: 100,
-  keyGenerator: ipKeyGenerator,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: 'ERR_TOO_MANY_REQUESTS' },
-});
-router.use(apiLimiter);
-
-// Login : 10 tentatives / 15 min par IP
-const loginLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 10,
-  keyGenerator: ipKeyGenerator,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: 'ERR_TOO_MANY_REQUESTS' },
-});
+// ── Rate limiters (voir rateLimits.js) ──
+const limiters = createRateLimiters();
+router.use(limiters.api);
+const loginLimiter = limiters.login;
 
 // Fonction utilitaire
 function errorResponse(res, status, messageOrCode) {
@@ -258,15 +241,7 @@ if (googleAuthEnabled) {
 // ══════════════════════════════════════
 //  PASSWORD RESET
 // ══════════════════════════════════════
-const forgotPasswordLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 5,
-  // Limit by requester IP to avoid targeted account lockout via useremail keying.
-  keyGenerator: ipKeyGenerator,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: 'ERR_TOO_MANY_REQUESTS' },
-});
+const forgotPasswordLimiter = limiters.forgotPassword;
 
 router.post(
   '/auth/forgot-password',

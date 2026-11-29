@@ -128,7 +128,7 @@ OCPP CP Admin permet de superviser et piloter une infrastructure de recharge pou
 ### Sécurité et monitoring
 - Détection de connexions en boucle (flapping)
 - Détection d'identités dupliquées (même identifiant depuis plusieurs IPs)
-- Rate limiting sur les API et l'authentification
+- Rate limiting par adresse IP : 10 échecs de connexion / 15 min, 5 demandes de mot de passe oublié / 15 min, 300 requêtes API non authentifiées / min (adresse lue derrière le reverse proxy si `webui.trustProxy`)
 - En-têtes de sécurité HTTP (Helmet)
 - Journalisation structurée avec rotation des fichiers
 - Génération automatique de certificats clients mTLS par borne (CA locale intégrée)

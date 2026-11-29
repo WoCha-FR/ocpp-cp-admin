@@ -7,11 +7,13 @@ describe('Backend hardening regressions', () => {
   const routesPath = path.join(__dirname, '../../src/routes.js');
   const dbPath = path.join(__dirname, '../../src/database.js');
 
-  it('uses IP-based key generator for forgot-password limiter', () => {
+  it('wires the shared rate limiters (behaviour tested in rateLimits.test.js)', () => {
     const src = fs.readFileSync(routesPath, 'utf8');
-    expect(src).toMatch(/const forgotPasswordLimiter = rateLimit\(/);
-    expect(src).toMatch(/keyGenerator:\s*ipKeyGenerator/);
-    expect(src).not.toMatch(/keyGenerator:\s*\(req\)\s*=>\s*req\.body\?\.useremail/);
+    expect(src).toMatch(/router\.use\(limiters\.api\)/);
+    expect(src).toMatch(/const loginLimiter = limiters\.login;/);
+    expect(src).toMatch(/router\.post\('\/auth\/login', loginLimiter,/);
+    expect(src).toMatch(/const forgotPasswordLimiter = limiters\.forgotPassword;/);
+    expect(src).not.toMatch(/keyGenerator:/);
   });
 
   it('keeps an explicit null password in PUT /chargepoints/:id (matchedData drops it)', () => {

@@ -127,7 +127,7 @@ OCPP CP Admin enables monitoring and managing electric vehicle charging infrastr
 ### Security and Monitoring
 - Connection loop detection (flapping)
 - Duplicate identity detection (same identifier from multiple IPs)
-- Rate limiting on APIs and authentication
+- Per-IP rate limiting: 10 failed logins / 15 min, 5 forgot-password requests / 15 min, 300 unauthenticated API requests / min (address read behind the reverse proxy when `webui.trustProxy` is set)
 - HTTP security headers (Helmet)
 - Structured logging with file rotation
 - Automatic per-charge-point mTLS client certificate generation (built-in local CA)
