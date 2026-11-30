@@ -18,6 +18,8 @@ const {
   remoteStopTransaction,
   remoteStartTransaction,
   pendingChargepoints,
+  refuseUnknownChargepoint,
+  clearUnknownChargepoint,
 } = require('./ocpp-common');
 const { OCPP16_STANDARD_KEYS } = require('./ocpp-server-16');
 const { buildSetVariableData } = require('./ocppVariables');
@@ -985,7 +987,7 @@ router.post(
 
     try {
       const cp = db.createChargepoint(identity, identity, pending.password, 0, data.site_id);
-      pendingChargepoints.delete(identity);
+      clearUnknownChargepoint(identity);
       broadcast('chargepoint_update', cp, cp.site_id ?? null);
       generateChargepointCert(identity);
       res.json(cp);
@@ -1003,7 +1005,8 @@ router.delete(
     const identity = req.params.identity;
     if (!pendingChargepoints.has(identity))
       return res.status(404).json({ error: 'ERR_NO_PENDING_CHARGEPOINT' });
-    pendingChargepoints.delete(identity);
+    // Refus mémorisé : ses tentatives suivantes sont rejetées sans revenir en attente
+    refuseUnknownChargepoint(identity);
     res.json({ ok: true });
   }
 );
@@ -1129,7 +1132,7 @@ router.put(
         disconnectChargepoint(before.identity, 'identity_changed');
         revokeChargepointCert(before.identity, 'identity_changed');
         generateChargepointCert(cp.identity);
-        pendingChargepoints.delete(cp.identity);
+        clearUnknownChargepoint(cp.identity);
         // Nouveau matériel : la configuration par défaut lui sera envoyée au premier BootNotification
         db.resetChargepointInitialized(cp.id);
         logger.info(`Chargepoint #${cp.id} identity changed: ${before.identity} -> ${cp.identity}`);
@@ -1189,7 +1192,7 @@ router.post('/chargepoints', requireRole('admin'), checkSchema(schema.ChargePoin
       data.mode,
       data.site_id
     );
-    pendingChargepoints.delete(data.identity);
+    clearUnknownChargepoint(data.identity);
     generateChargepointCert(data.identity);
     res.status(201).json(cp);
   } catch (e) {

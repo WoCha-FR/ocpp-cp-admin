@@ -223,7 +223,7 @@
     "cpAcceptTitle": "Accept chargepoint {{identity}}",
     "cpNoSiteAvailable": "No site available. Create a site before accepting a chargepoint.",
     "cpRefuse": "Refuse",
-    "cpRefuseConfirm": "Refuse chargepoint \"{{identity}}\"? It will be removed from the waiting list.",
+    "cpRefuseConfirm": "Refuse chargepoint \"{{identity}}\"? It will be removed from the waiting list and its connections rejected without notification until the server restarts (creating a charge point with this identity lifts the refusal).",
     "cpRefused": "Chargepoint {{identity}} refused",
     "cpCreated": "Chargepoint created",
     "cpUpdated": "Chargepoint updated",

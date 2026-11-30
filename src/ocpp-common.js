@@ -14,6 +14,27 @@ let wsBroadcast = null;
 const connectedClients = new Map();
 const pendingRemoteStarts = new Map();
 const pendingChargepoints = new Map();
+// Bornes inconnues refusées par un administrateur (identité → date du refus) : rejetées en
+// silence jusqu'au redémarrage, au lieu de revenir en attente (et de notifier) à chaque tentative.
+// Créer une borne avec cette identité lève le refus. Taille bornée (identités les plus anciennes
+// oubliées).
+const refusedChargepoints = new Map();
+const REFUSED_CHARGEPOINTS_MAX = 1000;
+
+function refuseUnknownChargepoint(identity) {
+  pendingChargepoints.delete(identity);
+  refusedChargepoints.delete(identity);
+  refusedChargepoints.set(identity, new Date().toISOString());
+  while (refusedChargepoints.size > REFUSED_CHARGEPOINTS_MAX) {
+    refusedChargepoints.delete(refusedChargepoints.keys().next().value);
+  }
+}
+
+// Borne enregistrée sous cette identité : plus en attente ni refusée
+function clearUnknownChargepoint(identity) {
+  pendingChargepoints.delete(identity);
+  refusedChargepoints.delete(identity);
+}
 const authRejectTracker = new Map();
 const reconnectTracker = new Map();
 const refusedNotifCooldown = new Map();
@@ -393,6 +414,13 @@ function createOCPPServerBase(options = {}) {
           .catch(() => {});
       }
       return reject(401, 'Charge point not authorized');
+    }
+
+    if (!cp && refusedChargepoints.has(handshake.identity)) {
+      logger.debug(
+        `Connection refused: unknown charge point ${handshake.identity} was refused by an administrator`
+      );
+      return reject(401, 'Charge point refused');
     }
 
     if (!cp) {
@@ -1323,6 +1351,9 @@ module.exports = {
   remoteStartTransaction,
   pendingRemoteStarts,
   pendingChargepoints,
+  refusedChargepoints,
+  refuseUnknownChargepoint,
+  clearUnknownChargepoint,
   checkConnectorErrorCooldown,
   debounceAvailabilityNotif,
   getSiteIdByIdentity,

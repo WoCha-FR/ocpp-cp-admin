@@ -223,7 +223,7 @@
     "cpAcceptTitle": "Accepter la borne {{identity}}",
     "cpNoSiteAvailable": "Aucun site disponible. Créez un site avant d'accepter une borne.",
     "cpRefuse": "Refuser",
-    "cpRefuseConfirm": "Refuser la borne \"{{identity}}\" ? Elle sera retirée de la liste d'attente.",
+    "cpRefuseConfirm": "Refuser la borne \"{{identity}}\" ? Elle sera retirée de la liste d'attente et ses connexions seront rejetées sans notification jusqu'au redémarrage du serveur (créer une borne avec cet identifiant lève le refus).",
     "cpRefused": "Borne {{identity}} refusée",
     "cpCreated": "Borne créée",
     "cpUpdated": "Borne mise à jour",

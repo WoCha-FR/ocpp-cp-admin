@@ -16,6 +16,14 @@ describe('Backend hardening regressions', () => {
     expect(src).not.toMatch(/keyGenerator:/);
   });
 
+  it('remembers a refused pending charge point and lifts it when the identity is registered (SEC-03)', () => {
+    const src = fs.readFileSync(routesPath, 'utf8');
+    const del = src.slice(src.indexOf("router.delete(\n  '/chargepoints/pending/:identity'"));
+    expect(del.slice(0, 600)).toMatch(/refuseUnknownChargepoint\(identity\)/);
+    expect(src.match(/clearUnknownChargepoint\(/g)).toHaveLength(3);
+    expect(src).not.toMatch(/pendingChargepoints\.delete\(/);
+  });
+
   it('keeps an explicit null password in PUT /chargepoints/:id (matchedData drops it)', () => {
     const src = fs.readFileSync(routesPath, 'utf8');
     const putRoute = src.slice(src.indexOf("'/chargepoints/:id',\n  requireRole('admin'),\n  ...validateSchema(schema.IdParam, schema.ChargePoint)"));

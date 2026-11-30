@@ -1283,7 +1283,7 @@ A connection with **no authentication at all** (plain WS without password) is no
 Charge points must be registered and authorized in the application to connect. Unrecognized charge points can be:
 - **Rejected** (default behavior)
 - **Automatically added** (`autoAddUnknownChargepoints: true`)
-- **Put pending** approval (`pendingUnknownChargepoints: true`)
+- **Put pending** approval (`pendingUnknownChargepoints: true`): one notification at the first attempt. **Accept** creates the charge point; **Refuse** removes it from the list and rejects its next attempts without notification until the server restarts (creating a charge point with this identity lifts the refusal)
 
 #### OCPP security profile enforcement
 

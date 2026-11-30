@@ -152,6 +152,67 @@ describe('ocpp-common — createOCPPServerBase auth', () => {
   });
 });
 
+// ── SEC-03 : borne inconnue refusée par un administrateur ──
+describe('ocpp-common — borne inconnue refusée', () => {
+  let ip = 0;
+  const attempt = (identity) => {
+    const server = ocppCommon.createOCPPServerBase();
+    const accept = jest.fn();
+    const reject = jest.fn();
+    server._authFn(accept, reject, { identity, remoteAddress: `10.3.0.${++ip}` });
+    return { accept, reject };
+  };
+  const pendingNotifs = () =>
+    mockNotifications.emit.mock.calls.filter(([type]) => type === 'pending_chargepoint');
+
+  beforeEach(() => {
+    configMock.ocpp.pendingUnknownChargepoints = true;
+    mockDb.getChargepointByIdentity.mockReturnValue(undefined);
+    mockNotifications.emit.mockClear();
+  });
+
+  afterEach(() => {
+    configMock.ocpp.pendingUnknownChargepoints = false;
+  });
+
+  it('une fois refusée, ses tentatives sont rejetées sans revenir en attente ni notifier', () => {
+    expect(attempt('CPREFUSED1').reject).toHaveBeenCalledWith(401, 'Charge point pending approval');
+    expect(pendingNotifs()).toHaveLength(1);
+
+    ocppCommon.refuseUnknownChargepoint('CPREFUSED1');
+    expect(ocppCommon.pendingChargepoints.has('CPREFUSED1')).toBe(false);
+
+    for (let i = 0; i < 3; i++) {
+      expect(attempt('CPREFUSED1').reject).toHaveBeenCalledWith(401, 'Charge point refused');
+    }
+    expect(ocppCommon.pendingChargepoints.has('CPREFUSED1')).toBe(false);
+    expect(pendingNotifs()).toHaveLength(1);
+  });
+
+  it('créer une borne avec cette identité lève le refus', () => {
+    ocppCommon.refuseUnknownChargepoint('CPREFUSED2');
+    ocppCommon.clearUnknownChargepoint('CPREFUSED2');
+    expect(attempt('CPREFUSED2').reject).toHaveBeenCalledWith(401, 'Charge point pending approval');
+  });
+
+  it("le refus ne touche pas une borne enregistrée sous cette identité", () => {
+    ocppCommon.refuseUnknownChargepoint('CPREFUSED3');
+    mockDb.getChargepointByIdentity.mockReturnValue({ id: 3, authorized: 1, password: null });
+    const { accept, reject } = attempt('CPREFUSED3');
+    expect(reject).not.toHaveBeenCalledWith(401, 'Charge point refused');
+    expect(accept).toHaveBeenCalled();
+    ocppCommon.clearUnknownChargepoint('CPREFUSED3');
+  });
+
+  it('garde au plus 1000 identités refusées, les plus anciennes oubliées', () => {
+    for (let i = 0; i < 1005; i++) ocppCommon.refuseUnknownChargepoint(`CPCAP${i}`);
+    expect(ocppCommon.refusedChargepoints.size).toBe(1000);
+    expect(ocppCommon.refusedChargepoints.has('CPCAP0')).toBe(false);
+    expect(ocppCommon.refusedChargepoints.has('CPCAP1004')).toBe(true);
+    ocppCommon.refusedChargepoints.clear();
+  });
+});
+
 // ── Fermeture des écrans d'un compte désactivé ou supprimé ──
 describe('ocpp-common — closeUiSessions', () => {
   it('délègue à la fonction enregistrée par le serveur web', () => {

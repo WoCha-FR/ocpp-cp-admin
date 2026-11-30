@@ -1277,7 +1277,7 @@ Une connexion **sans aucune authentification** (WS nu sans mot de passe) ne corr
 Les bornes doivent être enregistrées et autorisées dans l'application pour pouvoir se connecter. Les bornes non reconnues peuvent être :
 - **Rejetées** (comportement par défaut)
 - **Ajoutées automatiquement** (`autoAddUnknownChargepoints: true`)
-- **Mises en attente** d'approbation (`pendingUnknownChargepoints: true`)
+- **Mises en attente** d'approbation (`pendingUnknownChargepoints: true`) : une notification à la première tentative. **Accepter** crée la borne ; **Refuser** la retire de la liste et rejette ses tentatives suivantes sans notification jusqu'au redémarrage du serveur (créer une borne avec cet identifiant lève le refus)
 
 #### Enforcement des profils de sécurité OCPP
 
