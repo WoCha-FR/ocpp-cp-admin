@@ -55,6 +55,15 @@ const TRIGGER_TO_START_SOURCE = {
   EVDetected: 'local',
 };
 
+// Source d'une session démarrée par la borne (hors démarrage à distance). Un jeton présent
+// l'emporte sur le déclencheur : en « badge puis câble », le Started porte CablePluggedIn ET le
+// badge ; le classer « local » sautait aussi le contrôle du badge en mode 1 (badge inconnu
+// accepté, ex. session démarrée hors ligne). NoAuthorization = aucun jeton réel.
+function startSourceFor(triggerReason, idToken) {
+  if (idToken?.idToken && idToken.type !== 'NoAuthorization') return 'rfid';
+  return TRIGGER_TO_START_SOURCE[triggerReason] || 'rfid';
+}
+
 // LogStatusNotification 2.0.1 → statut affiché par l'interface (vocabulaire 1.6)
 const LOG_UPLOAD_UI_STATUS = {
   Uploaded: 'Uploaded',
@@ -128,6 +137,7 @@ function evaluateIdTokenOnUpdate({
   identity,
   chargepointId,
   isRemoteStart = false,
+  remoteSource = null,
 }) {
   const idTag = idToken.idToken;
   const tokenType = idToken.type || null;
@@ -179,7 +189,9 @@ function evaluateIdTokenOnUpdate({
 
   // Badge accepté sur une transaction démarrée sans identification : on le rattache
   if (!tx.id_tag) {
-    const changed = db.setTransactionIdTag(cp.id, txId, idTag, tokenType);
+    // Session ouverte au branchement (source « local ») : le badge en devient la source
+    const lateSource = isRemoteStart ? remoteSource || 'remote' : 'rfid';
+    const changed = db.setTransactionIdTag(cp.id, txId, idTag, tokenType, lateSource);
     if (changed > 0) {
       tx.id_tag = idTag;
       logger.info(`[2.0.1] Transaction ${txId} on ${identity}: badge ${idTag} attached`);
@@ -902,7 +914,7 @@ function register201Handlers(client, loggedHandle) {
       const isRemoteStart = triggerReason === 'RemoteStart' || remoteStartId != null || !!pending;
       const startSource = isRemoteStart
         ? pending?.entry.source || 'remote'
-        : TRIGGER_TO_START_SOURCE[triggerReason] || 'rfid';
+        : startSourceFor(triggerReason, idToken);
 
       let authStatus = 'Accepted';
       let authReason = null;
@@ -1176,6 +1188,7 @@ function register201Handlers(client, loggedHandle) {
           identity,
           chargepointId,
           isRemoteStart,
+          remoteSource: pending?.entry.source || null,
         });
       }
 
@@ -1875,4 +1888,4 @@ function register201Handlers(client, loggedHandle) {
 registerHandlersFn('2.0.1', register201Handlers);
 registerCallClientImpl('2.0.1', callClient201);
 
-module.exports = { register201Handlers, callClient201 };
+module.exports = { register201Handlers, callClient201, startSourceFor };

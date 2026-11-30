@@ -86,7 +86,7 @@ jest.mock('../../src/ocpp-common', () => ({
   pendingRemoteStarts: mockPendingRemoteStarts,
 }));
 
-const { callClient201, register201Handlers } = require('../../src/ocpp-server-201');
+const { callClient201, register201Handlers, startSourceFor } = require('../../src/ocpp-server-201');
 
 function makeLoggedHandle(client) {
   return function loggedHandle(action, handler) {
@@ -742,21 +742,63 @@ describe('ocpp-server-201 — TransactionEvent Started', () => {
     );
   });
 
-  it('maps triggerReason CablePluggedIn → start_source local', () => {
+  // TX-02 : « badge puis câble » → Started(CablePluggedIn) AVEC le badge. Le jeton fait la
+  // source (et donc le contrôle du badge en mode 1), pas le déclencheur.
+  const startedWith = (triggerReason, idToken, transactionId = 'TX-004') =>
     client._handlers['TransactionEvent']({
       eventType: 'Started',
-      triggerReason: 'CablePluggedIn',
-      transactionInfo: { transactionId: 'TX-004' },
-      idToken: { idToken: 'TAG001', type: 'ISO14443' },
+      triggerReason,
+      transactionInfo: { transactionId },
+      idToken,
       evse: { id: 1 },
       meterValue: [],
       timestamp: TS,
     });
-    expect(mockDb.createTransaction).toHaveBeenCalledWith(
-      expect.anything(), expect.anything(), expect.anything(), expect.anything(), expect.anything(),
-      'local',
-      expect.any(Object)
+  const createdSource = () => mockDb.createTransaction.mock.calls[0][5];
+  const createdStatus = () => mockDb.createTransaction.mock.calls[0][6].status ?? 'Active';
+
+  it('CablePluggedIn with a badge → start_source rfid, badge checked', () => {
+    startedWith('CablePluggedIn', { idToken: 'TAG001', type: 'ISO14443' });
+    expect(mockDb.authorizeIdTag).toHaveBeenCalledWith('TAG001', expect.anything(), 'ISO14443');
+    expect(createdSource()).toBe('rfid');
+  });
+
+  it('CablePluggedIn without badge, or with a NoAuthorization token → start_source local', () => {
+    startedWith('CablePluggedIn', undefined, 'TX-A');
+    startedWith('CablePluggedIn', { idToken: '', type: 'NoAuthorization' }, 'TX-B');
+    expect(mockDb.createTransaction.mock.calls.map((c) => c[5])).toEqual(['local', 'local']);
+    expect(mockDb.authorizeIdTag).not.toHaveBeenCalled();
+  });
+
+  it('mode 1: unknown badge on CablePluggedIn (e.g. started offline) → recorded as Rejected', () => {
+    mockDb.authorizeIdTag.mockReturnValue({ status: 'Invalid', reason: 'unknown_tag', tag: null });
+    const result = startedWith('CablePluggedIn', { idToken: 'INCONNU001', type: 'ISO14443' });
+    expect(result.idTokenInfo.status).toBe('Invalid');
+    expect(createdStatus()).toBe('Rejected');
+    expect(mockDb.addIdTagEvent).toHaveBeenCalledWith(
+      expect.anything(), null, 'INCONNU001', 'Invalid', 'unknown_tag', 'authorize'
     );
+  });
+
+  it('mode 1: generated badge on CablePluggedIn → Blocked', () => {
+    const result = startedWith('CablePluggedIn', { idToken: 'WEB-7', type: 'ISO14443' });
+    expect(result.idTokenInfo.status).toBe('Blocked');
+    expect(mockDb.authorizeIdTag).not.toHaveBeenCalled();
+  });
+
+  it('free mode: badge on CablePluggedIn accepted without check', () => {
+    mockDb.getChargepointByIdentity.mockReturnValue({ id: 1, mode: 3, site_id: 1 });
+    const result = startedWith('CablePluggedIn', { idToken: 'INCONNU001', type: 'ISO14443' });
+    expect(result.idTokenInfo.status).toBe('Accepted');
+    expect(mockDb.authorizeIdTag).not.toHaveBeenCalled();
+    expect(createdStatus()).toBe('Active');
+  });
+
+  it('startSourceFor: token first, then the trigger table', () => {
+    expect(startSourceFor('EVDetected', { idToken: 'AA:BB', type: 'MacAddress' })).toBe('rfid');
+    expect(startSourceFor('PowerPathClosed', null)).toBe('local');
+    expect(startSourceFor('Authorized', undefined)).toBe('rfid');
+    expect(startSourceFor('SomethingElse', undefined)).toBe('rfid');
   });
 
   it('passes transactionId as string (not Number)', () => {
@@ -1330,7 +1372,8 @@ describe('ocpp-server-201 — TransactionEvent Updated with idToken', () => {
   it('authorizes the badge and attaches it to the tag-less transaction', () => {
     const result = updated();
     expect(mockDb.authorizeIdTag).toHaveBeenCalledWith('TAG001', 1, 'ISO14443');
-    expect(mockDb.setTransactionIdTag).toHaveBeenCalledWith(1, 'TX-001', 'TAG001', 'ISO14443');
+    // Session ouverte au branchement : le badge en devient la source
+    expect(mockDb.setTransactionIdTag).toHaveBeenCalledWith(1, 'TX-001', 'TAG001', 'ISO14443', 'rfid');
     expect(result).toEqual({ idTokenInfo: { status: 'Accepted' } });
   });
 
@@ -3074,7 +3117,8 @@ describe('ocpp-server-201 — lot E démarrage à distance (H3)', () => {
       timestamp: TS,
     });
     expect(result.idTokenInfo.status).toBe('Accepted');
-    expect(mockDb.setTransactionIdTag).toHaveBeenCalledWith(1, 'TX-PLUG', 'MGR-1', 'Central');
+    // Source de la demande (démarrage depuis le site web)
+    expect(mockDb.setTransactionIdTag).toHaveBeenCalledWith(1, 'TX-PLUG', 'MGR-1', 'Central', 'web');
     expect(mockPendingRemoteStarts.has('CP001_1')).toBe(false);
   });
 

@@ -2985,6 +2985,19 @@ describe('database — transactions multi-EVSE et badge tardif', () => {
     db.stopTransaction(cpId, 'TX-LATE-PRO', 0, START, 'Local');
   });
 
+  it('setTransactionIdTag : une session ouverte au branchement prend la source du badge', () => {
+    db.createTransaction(cpId, 1, '', 0, START, 'local', { transactionId: 'TX-SRC-L', evse_id: 2 });
+    db.createTransaction(cpId, 2, '', 0, START, 'web', { transactionId: 'TX-SRC-W', evse_id: 2 });
+    db.createTransaction(cpId, 3, '', 0, START, 'local', { transactionId: 'TX-SRC-N', evse_id: 2 });
+    expect(db.setTransactionIdTag(cpId, 'TX-SRC-L', 'TAG-S1', null, 'rfid')).toBe(1);
+    expect(db.setTransactionIdTag(cpId, 'TX-SRC-W', 'TAG-S2', null, 'rfid')).toBe(1);
+    expect(db.setTransactionIdTag(cpId, 'TX-SRC-N', 'TAG-S3', null)).toBe(1);
+    expect(db.getTransactionByTransactionId(cpId, 'TX-SRC-L').start_source).toBe('rfid');
+    expect(db.getTransactionByTransactionId(cpId, 'TX-SRC-W').start_source).toBe('web');
+    expect(db.getTransactionByTransactionId(cpId, 'TX-SRC-N').start_source).toBe('local');
+    for (const id of ['TX-SRC-L', 'TX-SRC-W', 'TX-SRC-N']) db.stopTransaction(cpId, id, 0, START, 'Local');
+  });
+
   it('setTransactionIdTag ne remplace jamais un badge déjà enregistré ni une transaction clôturée', () => {
     expect(db.setTransactionIdTag(cpId, 'TX-NOTAG', 'AUTRE', null)).toBe(0);
     expect(db.getTransactionByTransactionId(cpId, 'TX-NOTAG').id_tag).toBe('TAG-LATE');

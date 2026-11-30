@@ -2131,7 +2131,15 @@ function getActiveTransactionByConnector(chargepointId, connectorId, evseId = nu
 // Renseigne le badge d'une transaction démarrée sans identification (2.0.1 : câble branché puis
 // badge présenté dans un TransactionEvent Updated). Sans effet si un badge est déjà enregistré.
 // Le titulaire et la catégorie du badge sont figés à ce moment, avec le site figé au démarrage.
-function setTransactionIdTag(chargepointId, transactionId, idTag, idTokenType = null) {
+// startSource : source d'une session ouverte au branchement (« local ») une fois le badge connu ;
+// une source à distance (remote / web) n'est jamais remplacée
+function setTransactionIdTag(
+  chargepointId,
+  transactionId,
+  idTag,
+  idTokenType = null,
+  startSource = null
+) {
   const tx = getTransactionByTransactionId(chargepointId, transactionId);
   const siteId =
     tx && tx.site_id != null
@@ -2141,7 +2149,9 @@ function setTransactionIdTag(chargepointId, transactionId, idTag, idTokenType = 
   return db
     .prepare(
       `UPDATE transactions SET id_tag = ?, id_token_type = COALESCE(?, id_token_type),
-         user_id = ?, user_name = ?, tag_category = ?
+         user_id = ?, user_name = ?, tag_category = ?,
+         start_source = CASE WHEN start_source = 'local' THEN COALESCE(?, start_source)
+                             ELSE start_source END
        WHERE chargepoint_id = ? AND transaction_id = ? AND status = 'Active'
          AND (id_tag IS NULL OR id_tag = '')`
     )
@@ -2151,6 +2161,7 @@ function setTransactionIdTag(chargepointId, transactionId, idTag, idTokenType = 
       attribution.user_id,
       attribution.user_name,
       attribution.tag_category,
+      startSource,
       chargepointId,
       String(transactionId)
     ).changes;
