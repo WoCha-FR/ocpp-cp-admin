@@ -523,6 +523,10 @@ function createOCPPServerBase(options = {}) {
   server.on('client', (client) => {
     const identity = client.identity;
 
+    // Reconnexions en boucle : toute connexion acceptée compte, y compris après une fermeture
+    // propre (borne qui redémarre en boucle). Alerte au seuil (notifs.flapThreshold).
+    const flapping = trackFlapping(identity);
+
     const existingClient = connectedClients.get(identity);
     if (existingClient) {
       const oldAddr = existingClient.session?.remoteAddress;
@@ -543,7 +547,8 @@ function createOCPPServerBase(options = {}) {
           )
           .catch(() => {});
       }
-      if (trackFlapping(identity)) {
+      // Reconnexion par-dessus une connexion encore ouverte au seuil : la nouvelle est refusée
+      if (flapping) {
         try {
           client.close();
           // eslint-disable-next-line no-unused-vars

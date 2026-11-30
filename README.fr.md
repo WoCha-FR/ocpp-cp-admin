@@ -610,7 +610,7 @@ Les champs obligatoires sont validés avant l'enregistrement. L'application red�
 |---|---|
 | `authRejectThreshold` | Nombre de rejets d'autorisation RFID avant notification |
 | `authRejectWindowMinutes` | Fenêtre de temps pour le comptage des rejets RFID (minutes) |
-| `flapThreshold` | Nombre de reconnexions rapides d'une borne avant alerte flapping |
+| `flapThreshold` | Nombre de connexions d'une borne dans la fenêtre avant alerte flapping (toute connexion acceptée compte, même après une déconnexion propre) |
 | `flapWindowMinutes` | Fenêtre de temps pour la détection de flapping (minutes) |
 | `refusedCooldownMinutes` | Délai entre deux notifications `chargepoint_refused` pour la même identité (défaut : 60 min) |
 | `reconnectGracePeriodSeconds` | Délai de grâce en secondes avant l'envoi de la notification hors ligne. Si la borne se reconnecte dans ce délai, les notifications offline et online sont supprimées (défaut : `60`) |

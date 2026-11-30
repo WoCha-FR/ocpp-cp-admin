@@ -616,7 +616,7 @@ Required fields are validated before saving. The application restarts automatica
 |---|---|
 | `authRejectThreshold` | Number of RFID authorization rejections before notification |
 | `authRejectWindowMinutes` | Time window for RFID rejection counting (minutes) |
-| `flapThreshold` | Number of rapid reconnections before flapping alert |
+| `flapThreshold` | Number of connections from a charge point within the window before a flapping alert (every accepted connection counts, even after a clean disconnect) |
 | `flapWindowMinutes` | Time window for flapping detection (minutes) |
 | `refusedCooldownMinutes` | Cooldown between two `chargepoint_refused` notifications for the same identity (default: 60 min) |
 | `reconnectGracePeriodSeconds` | Grace period in seconds before sending the offline notification. If the chargepoint reconnects within this delay, both offline and online notifications are suppressed (default: `60`) |

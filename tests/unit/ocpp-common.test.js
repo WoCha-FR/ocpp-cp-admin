@@ -958,6 +958,81 @@ describe('ocpp-common — période de grâce offline', () => {
   });
 });
 
+// ── Reconnexions en boucle (flapping) ──
+// SEC-19 : seules les reconnexions par-dessus une connexion encore ouverte étaient comptées ; une
+// borne qui se reconnecte en boucle avec des fermetures propres n'était jamais signalée.
+describe('ocpp-common — reconnexions en boucle (flapping)', () => {
+  const { EventEmitter } = require('events');
+
+  function makeClient(identity) {
+    const client = new EventEmitter();
+    client.identity = identity;
+    client.session = { remoteAddress: '1.2.3.4' };
+    client.protocol = 'ocpp1.6';
+    client.close = jest.fn();
+    client.handle = jest.fn();
+    return client;
+  }
+
+  const flapNotifs = () =>
+    mockNotifications.emit.mock.calls.filter(([type]) => type === 'identity_flapping');
+
+  // n connexions de la même identité, chacune fermée proprement avant la suivante
+  async function cleanCycles(server, identity, n, gapMs = 10_000) {
+    const clients = [];
+    for (let i = 0; i < n; i++) {
+      const c = makeClient(identity);
+      server.emit('client', c);
+      clients.push(c);
+      c.emit('close');
+      await jest.advanceTimersByTimeAsync(gapMs);
+    }
+    return clients;
+  }
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+    ocppCommon.registerHandlersFn('1.6', jest.fn());
+    mockDb.getChargepointByIdentity.mockReturnValue({ id: 1, site_id: 10, site_name: 'Site' });
+    mockNotifications.emit.mockClear();
+  });
+
+  afterEach(() => {
+    jest.clearAllTimers();
+    jest.useRealTimers();
+  });
+
+  it('signale 4 connexions fermées proprement en moins de 2 minutes, une seule fois, sans couper', async () => {
+    const server = ocppCommon.createOCPPServerBase();
+    const clients = await cleanCycles(server, 'CP_FLAP_CLEAN', 5);
+    expect(flapNotifs()).toHaveLength(1);
+    expect(flapNotifs()[0][1]).toMatchObject({ identity: 'CP_FLAP_CLEAN', count: 4 });
+    expect(flapNotifs()[0][2]).toEqual({ siteId: 10 });
+    expect(clients.every((c) => c.close.mock.calls.length === 0)).toBe(true);
+  });
+
+  it('ne signale rien sous le seuil (3 connexions)', async () => {
+    const server = ocppCommon.createOCPPServerBase();
+    await cleanCycles(server, 'CP_FLAP_THREE', 3);
+    expect(flapNotifs()).toHaveLength(0);
+  });
+
+  it('ne signale rien si les connexions sont espacées au-delà de la fenêtre', async () => {
+    const server = ocppCommon.createOCPPServerBase();
+    await cleanCycles(server, 'CP_FLAP_SLOW', 4, 50_000);
+    expect(flapNotifs()).toHaveLength(0);
+  });
+
+  it('reconnexions par-dessus une connexion encore ouverte : la 4e est refusée', () => {
+    const server = ocppCommon.createOCPPServerBase();
+    const clients = [1, 2, 3, 4].map(() => makeClient('CP_FLAP_OVERLAP'));
+    clients.forEach((c) => server.emit('client', c));
+    expect(flapNotifs()).toHaveLength(1);
+    expect(clients[3].close).toHaveBeenCalled();
+    expect(clients[2].close).not.toHaveBeenCalled();
+  });
+});
+
 // ── remoteStopTransaction ──
 describe('ocpp-common — remoteStopTransaction', () => {
   beforeEach(() => {
