@@ -837,6 +837,8 @@ function shouldRefreshDetail(eventType, cpIdentity, cpId) {
       transactions:   ['transaction_start', 'transaction_stop', 'transaction_updated'],
       mytransactions: ['transaction_start', 'transaction_stop', 'transaction_updated'],
       mycharge:       ['chargepoint_connected', 'chargepoint_disconnected', 'status_update', 'transaction_updated', 'transaction_start', 'transaction_stop'],
+      // Détail d'une session : actualisé seulement par ses propres événements (isDisplayedTransaction)
+      transactiondetail: [],
     };
     if (pageEvents[currentPage] && !pageEvents[currentPage].includes(eventType)) return false;
     return true;
@@ -900,6 +902,8 @@ function handleRealtimeEvent(type, data) {
       break;
     case 'transaction_stop':
       toast(t('realTime.transactionStopped', { identity: data.identity }), 'info');
+      // Fin, clôture serveur ou correction par l'arrêt réel de la session affichée
+      if (isDisplayedTransaction(data)) scheduleTxDetailReload();
       if (shouldRefreshDetail('transaction_stop', data.identity, null) && (currentPage !== 'chargepoints' || cpEventMatchesFilters(data.identity, null))) refreshCurrentPage();
       break;
     case 'meter_values':
@@ -909,6 +913,7 @@ function handleRealtimeEvent(type, data) {
       if (shouldRefreshDetail('chargepoint_meter_update', data.identity, null)) refreshCurrentPage();
       break;
     case 'transaction_updated':
+      if (isDisplayedTransaction(data) && txDetailContext.tx.status === 'Active') scheduleTxDetailReload();
       if (currentPage === 'transactions' && !txPageNeedsRefresh(txFilters)) break;
       if (currentPage === 'mytransactions' && !txPageNeedsRefresh(myTxFilters)) break;
       if (shouldRefreshDetail('transaction_updated', data.identity, null)) refreshCurrentPage();
@@ -4959,36 +4964,79 @@ async function showTransactionDetail(txRowId, lastPage) {
   currentPage = 'transactiondetail';
   document.getElementById('pageTitle').textContent = t('transac.transacGraphTitle', { id: '…' });
   document.querySelectorAll('.sidebar-nav a').forEach(a => a.classList.toggle('active', a.dataset.page === lastPage));
-  document.getElementById('topbarActions').innerHTML =
-    `<button class="btn btn-secondary" data-onclick="navigate('${lastPage}')">← ${t('charts.cBtnReturn')}</button>`;
-  document.getElementById('pageContent').innerHTML =
-    `<p id="txDetailLoading" class="text-muted">${t('charts.cLoading')}</p>`;
-
   txDetailContext.transactionId = transactionId;
   txDetailContext.lastPage = lastPage;
+  txDetailContext.tx = null;
+  txDetailContext.data = null;
+  renderTxDetailTopbar(null);
+  document.getElementById('pageContent').innerHTML =
+    `<p id="txDetailLoading" class="text-muted">${t('charts.cLoading')}</p>`;
 
   try {
     const [tx, data] = await Promise.all([
       api('GET', '/transactions/' + transactionId),
       api('GET', '/transactions/' + transactionId + '/values')
     ]);
+    if (currentPage !== 'transactiondetail' || txDetailContext.transactionId !== transactionId) return;
     txDetailContext.tx = tx;
     txDetailContext.data = data;
     document.getElementById('pageTitle').textContent = t('transac.transacGraphTitle', { id: tx.transaction_id });
-    if (tx.status === 'Active' && canCloseTransaction(tx)
-      && currentPage === 'transactiondetail' && txDetailContext.transactionId === transactionId) {
-      document.getElementById('topbarActions').insertAdjacentHTML('beforeend',
-        ` <button class="btn btn-danger" data-onclick="withBtn(this, () => closeTransactionManually(${tx.id}, ${jsArg(tx.transaction_id)}))">${t('transac.closeManually')}</button>`);
-    }
-    if (tx.can_correct && currentPage === 'transactiondetail' && txDetailContext.transactionId === transactionId) {
-      document.getElementById('topbarActions').insertAdjacentHTML('beforeend',
-        ` <button class="btn btn-indigo" data-onclick="withBtn(this, () => showBadgeCorrectionModal(${tx.id}))">✏️ ${t('corrections.correctBadge')}</button>`);
-    }
+    renderTxDetailTopbar(tx);
     renderTransactionDetail(tx, data);
   } catch (err) {
     const el = document.getElementById('txDetailLoading');
     if (el) el.textContent = `${t('common.error')}: ${err.message}`;
   }
+}
+
+// Barre du haut du détail : retour, puis selon la session et les droits « Clore manuellement »
+// (session active) et « Corriger le badge ». tx = null tant que la session n'est pas chargée.
+function renderTxDetailTopbar(tx) {
+  let html = `<button class="btn btn-secondary" data-onclick="navigate('${txDetailContext.lastPage}')">← ${t('charts.cBtnReturn')}</button>`;
+  if (tx && tx.status === 'Active' && canCloseTransaction(tx)) {
+    html += ` <button class="btn btn-danger" data-onclick="withBtn(this, () => closeTransactionManually(${tx.id}, ${jsArg(tx.transaction_id)}))">${t('transac.closeManually')}</button>`;
+  }
+  if (tx && tx.can_correct) {
+    html += ` <button class="btn btn-indigo" data-onclick="withBtn(this, () => showBadgeCorrectionModal(${tx.id}))">✏️ ${t('corrections.correctBadge')}</button>`;
+  }
+  document.getElementById('topbarActions').innerHTML = html;
+}
+
+// Actualisation en direct : relevés (transaction_updated) et fin (transaction_stop) de la session
+// affichée. Rechargement silencieux, sans « Chargement… » ; ignoré si l'utilisateur a changé de page.
+async function reloadTransactionDetail() {
+  const transactionId = txDetailContext.transactionId;
+  if (currentPage !== 'transactiondetail' || !transactionId) return;
+  try {
+    const [tx, data] = await Promise.all([
+      api('GET', '/transactions/' + transactionId),
+      api('GET', '/transactions/' + transactionId + '/values')
+    ]);
+    if (currentPage !== 'transactiondetail' || txDetailContext.transactionId !== transactionId) return;
+    txDetailContext.tx = tx;
+    txDetailContext.data = data;
+    renderTxDetailTopbar(tx);
+    renderTransactionDetail(tx, data);
+  } catch (err) {
+    console.warn('Transaction detail refresh failed:', err.message);
+  }
+}
+
+// Les relevés arrivent par salves (un événement par relevé) : un seul rechargement par seconde
+let txDetailReloadTimer = null;
+function scheduleTxDetailReload() {
+  if (txDetailReloadTimer) return;
+  txDetailReloadTimer = setTimeout(async () => {
+    try { await reloadTransactionDetail(); } finally { txDetailReloadTimer = null; }
+  }, 1000);
+}
+
+// L'événement concerne-t-il la session affichée ? (transaction_id OCPP unique par borne seulement)
+function isDisplayedTransaction(data) {
+  const tx = txDetailContext.tx;
+  return currentPage === 'transactiondetail' && !!tx && !!data
+    && data.identity === tx.chargepoint_identity
+    && data.transactionId != null && String(data.transactionId) === String(tx.transaction_id);
 }
 
 // Clôture manuelle : admin, ou manager du site de la borne (même contrôle que la route)
@@ -5148,12 +5196,12 @@ function refreshTransactionDetail() {
   currentPage = 'transactiondetail';
   document.getElementById('pageTitle').textContent = t('transac.transacGraphTitle', { id: txDetailContext.tx?.transaction_id ?? '…' });
   document.querySelectorAll('.sidebar-nav a').forEach(a => a.classList.toggle('active', a.dataset.page === txDetailContext.lastPage));
-  document.getElementById('topbarActions').innerHTML =
-    `<button class="btn btn-secondary" data-onclick="navigate('${txDetailContext.lastPage}')">← ${t('charts.cBtnReturn')}</button>`;
+  renderTxDetailTopbar(txDetailContext.tx);
 
   if (txDetailContext.tx && txDetailContext.data) {
     renderTransactionDetail(txDetailContext.tx, txDetailContext.data);
   }
+  reloadTransactionDetail();
 }
 
 // Un seul instant sur la courbe (session en cours sans relevé) : l'échelle linéaire inventerait
