@@ -369,6 +369,7 @@
     "cpProfilePurpose": "Purpose",
     "cpProfileKind": "Kind",
     "cpProfileConnector": "Connector",
+    "cpProfileEvse": "EVSE",
     "cpProfileStack": "Stack level",
     "cpProfileUnit": "Unit",
     "cpProfileValidity": "Validity",

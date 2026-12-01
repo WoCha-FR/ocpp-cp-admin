@@ -92,6 +92,7 @@ const ENV_OVERRIDES = [
   // ── Comportement OCPP ──
   { env: 'CPADMIN_OCPP_STRICT_MODE', path: ['ocpp', 'strictMode'] },
   { env: 'CPADMIN_OCPP_CALL_TIMEOUT', path: ['ocpp', 'callTimeoutSeconds'] },
+  { env: 'CPADMIN_OCPP_WS_RATE_LIMIT', path: ['ocpp', 'wsRateLimitPerMinute'] },
   { env: 'CPADMIN_OCPP_AUTO_ADD', path: ['ocpp', 'autoAddUnknownChargepoints'] },
   { env: 'CPADMIN_OCPP_PENDING_UNKNOWN', path: ['ocpp', 'pendingUnknownChargepoints'] },
   { env: 'CPADMIN_OCPP_V16_ENABLED', path: ['ocpp', 'v16', 'enabled'] },
@@ -282,6 +283,13 @@ const CONFIG_FIELDS = [
   { key: 'ocpp.strictMode', section: 'ocpp', type: 'boolean', required: false, sensitive: false },
   {
     key: 'ocpp.callTimeoutSeconds',
+    section: 'ocpp',
+    type: 'number',
+    required: false,
+    sensitive: false,
+  },
+  {
+    key: 'ocpp.wsRateLimitPerMinute',
     section: 'ocpp',
     type: 'number',
     required: false,

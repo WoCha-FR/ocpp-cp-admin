@@ -2078,3 +2078,44 @@ describe('ocpp-common — enforcement des profils de sécurité OCPP 1.6', () =>
     );
   });
 });
+
+// ── Limite de connexions OCPP par adresse IP (ocpp.wsRateLimitPerMinute) ──
+describe('ocpp-common — limite de connexions par adresse IP', () => {
+  let ipCounter = 0;
+  function attempts(count, ip) {
+    mockDb.getChargepointByIdentity.mockReturnValue(null);
+    const server = ocppCommon.createOCPPServerBase({ protocols: ['ocpp1.6'] });
+    const codes = [];
+    for (let i = 0; i < count; i++) {
+      const reject = jest.fn();
+      server._authFn(jest.fn(), reject, {
+        identity: `CP-RATE-${i}`,
+        remoteAddress: ip,
+        protocols: new Set(['ocpp1.6']),
+        request: { socket: {} },
+      });
+      codes.push(reject.mock.calls[0]?.[0] === 429 ? 429 : 'ok');
+    }
+    return codes;
+  }
+
+  afterEach(() => {
+    delete configMock.ocpp.wsRateLimitPerMinute;
+  });
+
+  it('60 connexions par minute par défaut, puis refus 429', () => {
+    const codes = attempts(61, `10.40.0.${++ipCounter}`);
+    expect(codes.filter((c) => c === 'ok')).toHaveLength(60);
+    expect(codes[60]).toBe(429);
+  });
+
+  it('limite réglable', () => {
+    configMock.ocpp.wsRateLimitPerMinute = 3;
+    expect(attempts(4, `10.40.0.${++ipCounter}`)).toEqual(['ok', 'ok', 'ok', 429]);
+  });
+
+  it('0 = sans limite', () => {
+    configMock.ocpp.wsRateLimitPerMinute = 0;
+    expect(attempts(200, `10.40.0.${++ipCounter}`)).not.toContain(429);
+  });
+});

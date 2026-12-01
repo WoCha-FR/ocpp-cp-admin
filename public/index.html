@@ -2392,10 +2392,29 @@ async function clearCpLogMessages(cpId, identity) {
 let _cpProfilesById = {};
 let _cpConnectors = [];
 let _cpEvses = [];
+let _cpIs201 = false;
+
+// Cible d'un profil : en 1.6 un connecteur, en 2.0.1 un EVSE (le serveur envoie la valeur comme
+// evseId ; deux EVSE ont chacun leur connecteur n° 1, d'où une liste d'EVSE et non de connecteurs)
+function profileTargetLabel() {
+  return _cpIs201 ? t('chargepoint.cpProfileEvse') : t('chargepoint.cpProfileConnector');
+}
+
+function profileTargetOptions() {
+  const station = `<option value="0">0 — ${t('common.chargepoint_one')}</option>`;
+  if (!_cpIs201) {
+    return station + _cpConnectors.map(c => `<option value="${c.connector_id}">${c.connector_id}${c.connector_name ? ' — ' + escapeHtml(c.connector_name) : ''}</option>`).join('');
+  }
+  const evses = _cpEvses.length
+    ? _cpEvses
+    : [...new Set(_cpConnectors.map(c => c.evse_id).filter(id => id > 0))].map(evse_id => ({ evse_id }));
+  return station + evses.map(e => `<option value="${e.evse_id}">EVSE ${e.evse_id}${e.evse_name ? ' — ' + escapeHtml(e.evse_name) : ''}</option>`).join('');
+}
 
 async function renderDetailTabChargingProfiles(cp) {
   _cpConnectors = cp.connectors || [];
   _cpEvses = cp.evses || [];
+  _cpIs201 = cp.ocpp_version === '2.0.1';
   document.getElementById('detailTabContent').innerHTML = `
     <div class="card">
       <div class="card-header">
@@ -2419,13 +2438,8 @@ async function renderDetailTabChargingProfiles(cp) {
       </div>
       <div style="padding:12px 16px;display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap">
         <div class="form-group" style="margin:0">
-          <label>${t('chargepoint.cpProfileConnector')}</label>
-          <select id="compConnectorId">
-            <option value="0">0 — ${t('common.chargepoint_one')}</option>
-            ${cp.ocpp_version === '2.0.1'
-              ? _cpEvses.map(e => `<option value="${e.evse_id}">${e.evse_id}${e.evse_name ? ' — ' + escapeHtml(e.evse_name) : ''}</option>`).join('')
-              : _cpConnectors.map(c => `<option value="${c.connector_id}">${c.connector_id}${c.connector_name ? ' — ' + escapeHtml(c.connector_name) : ''}</option>`).join('')}
-          </select>
+          <label>${profileTargetLabel()}</label>
+          <select id="compConnectorId">${profileTargetOptions()}</select>
         </div>
         <div class="form-group" style="margin:0">
           <label>${t('chargepoint.cpCompScheduleDuration')}</label>
@@ -2465,7 +2479,7 @@ async function loadChargingProfiles(cpId) {
             <th>${t('chargepoint.cpProfileId')}</th>
             <th>${t('chargepoint.cpProfilePurpose')}</th>
             <th>${t('chargepoint.cpProfileKind')}</th>
-            <th>${t('chargepoint.cpProfileConnector')}</th>
+            <th>${profileTargetLabel()}</th>
             <th>${t('chargepoint.cpProfileStack')}</th>
             <th>${t('chargepoint.cpProfileUnit')}</th>
             <th>${t('chargepoint.cpProfileValidity')}</th>
@@ -2478,7 +2492,7 @@ async function loadChargingProfiles(cpId) {
                 <td>${p.profile_id}</td>
                 <td style="font-size:12px">${p.profile_purpose}</td>
                 <td>${p.profile_kind}${p.recurrency_kind ? ` (${p.recurrency_kind})` : ''}</td>
-                <td>${p.connector_id ?? '-'}</td>
+                <td>${p.connector_id == null ? '-' : p.connector_id === 0 ? t('common.chargepoint_one') : p.connector_id}</td>
                 <td>${p.stack_level}</td>
                 <td>${p.charging_rate_unit}</td>
                 <td class="text-muted" style="font-size:12px;white-space:nowrap">${p.valid_from ? formatDate(p.valid_from) : ''}${p.valid_from && p.valid_to ? ' → ' : ''}${p.valid_to ? formatDate(p.valid_to) : ''}</td>
@@ -2839,11 +2853,8 @@ async function showCreateProfileModal(cpId, isOnline) {
       </select>
     </div>
     <div class="form-group" id="cp_connector_row" style="display:none">
-      <label>${t('chargepoint.cpProfileConnector')}</label>
-      <select id="cp_connector">
-        <option value="0">0 — ${t('common.chargepoint_one')}</option>
-        ${_cpConnectors.map(c => `<option value="${c.connector_id}">${c.connector_id}${c.connector_name ? ' — ' + escapeHtml(c.connector_name) : ''}</option>`).join('')}
-      </select>
+      <label>${profileTargetLabel()}</label>
+      <select id="cp_connector">${profileTargetOptions()}</select>
     </div>
     <div class="form-group">
       <label>${t('chargepoint.cpProfileStack')} (0-99)</label>

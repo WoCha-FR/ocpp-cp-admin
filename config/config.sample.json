@@ -23,6 +23,7 @@
     "v201": { "enabled": false, "enforceSecurityProfile": false },
     "strictMode": true,
     "callTimeoutSeconds": 45,
+    "wsRateLimitPerMinute": 10,
     "autoAddUnknownChargepoints": false,
     "pendingUnknownChargepoints": false,
     "trustProxyProto": false,

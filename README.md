@@ -387,6 +387,7 @@ Values from `config.json` can be overridden by environment variables. The JSON f
 |---|---|---|
 | `CPADMIN_OCPP_STRICT_MODE` | `ocpp.strictMode` | `false` (disable strict validation of OCPP messages against the JSON schemas) |
 | `CPADMIN_OCPP_CALL_TIMEOUT` | `ocpp.callTimeoutSeconds` | `45` |
+| `CPADMIN_OCPP_WS_RATE_LIMIT` | `ocpp.wsRateLimitPerMinute` | `10` (OCPP connections per minute and per IP address, `0` = no limit) |
 | `CPADMIN_OCPP_AUTO_ADD` | `ocpp.autoAddUnknownChargepoints` | `false` (`true` auto-registers unknown charge points — avoid on an Internet-facing server) |
 | `CPADMIN_OCPP_PENDING_UNKNOWN` | `ocpp.pendingUnknownChargepoints` | `true` (queue unknown charge points for approval) |
 | `CPADMIN_OCPP_V16_ENABLED` | `ocpp.v16.enabled` | `false` (disable OCPP 1.6 support) |
@@ -530,6 +531,7 @@ Required fields are validated before saving. The application restarts automatica
   "wsPort": 9000,
   "strictMode": true,
   "callTimeoutSeconds": 45,
+  "wsRateLimitPerMinute": 10,
   "autoAddUnknownChargepoints": false,
   "pendingUnknownChargepoints": true,
   "trustProxyProto": false,
@@ -562,6 +564,7 @@ Required fields are validated before saving. The application restarts automatica
 | `wsPort` | WebSocket (WS) port |
 | `strictMode` | OCPP strict mode (message validation) |
 | `callTimeoutSeconds` | Timeout in seconds waiting for a response to an OCPP call |
+| `wsRateLimitPerMinute` | OCPP connections accepted per minute and per IP address (10 by default, `0` = no limit). Charge points of a site behind the same router share one IP address and reconnect together after a power cut: allow at least their number |
 | `autoAddUnknownChargepoints` | Automatically add unknown charge points that connect |
 | `pendingUnknownChargepoints` | Put unknown charge points pending admin approval |
 | `trustProxyProto` | Trust the `X-Forwarded-Proto` header (`https` / `wss`) to recognize a WSS connection terminated upstream by a reverse proxy (e.g. Traefik) that then forwards to the app as plain WS: the charge point is shown as connected over WSS and the logs say so. No effect on authentication. Enable only behind such a proxy — see [OCPP security profile enforcement](#ocpp-security-profile-enforcement) |

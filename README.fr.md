@@ -381,6 +381,7 @@ Les valeurs de `config.json` peuvent être surchargées par variables d'environn
 |---|---|---|
 | `CPADMIN_OCPP_STRICT_MODE` | `ocpp.strictMode` | `false` (désactiver la validation stricte des messages OCPP par les schémas JSON) |
 | `CPADMIN_OCPP_CALL_TIMEOUT` | `ocpp.callTimeoutSeconds` | `45` |
+| `CPADMIN_OCPP_WS_RATE_LIMIT` | `ocpp.wsRateLimitPerMinute` | `10` (connexions OCPP par minute et par adresse IP, `0` = sans limite) |
 | `CPADMIN_OCPP_AUTO_ADD` | `ocpp.autoAddUnknownChargepoints` | `false` (`true` enregistre automatiquement les bornes inconnues — à éviter sur un serveur exposé à Internet) |
 | `CPADMIN_OCPP_PENDING_UNKNOWN` | `ocpp.pendingUnknownChargepoints` | `true` (mettre les bornes inconnues en attente d'approbation) |
 | `CPADMIN_OCPP_V16_ENABLED` | `ocpp.v16.enabled` | `false` (désactiver le support OCPP 1.6) |
@@ -524,6 +525,7 @@ Les champs obligatoires sont validés avant l'enregistrement. L'application red�
   "wsPort": 9000,
   "strictMode": true,
   "callTimeoutSeconds": 45,
+  "wsRateLimitPerMinute": 10,
   "autoAddUnknownChargepoints": false,
   "pendingUnknownChargepoints": true,
   "trustProxyProto": false,
@@ -556,6 +558,7 @@ Les champs obligatoires sont validés avant l'enregistrement. L'application red�
 | `wsPort` | Port WebSocket (WS) |
 | `strictMode` | Mode strict OCPP (validation des messages) |
 | `callTimeoutSeconds` | Délai d'attente en secondes pour la réponse à un appel OCPP |
+| `wsRateLimitPerMinute` | Connexions OCPP acceptées par minute et par adresse IP (10 par défaut, `0` = sans limite). Les bornes d'un site derrière une même box partagent une adresse IP et se reconnectent ensemble après une coupure : prévoir au moins leur nombre |
 | `autoAddUnknownChargepoints` | Ajouter automatiquement les bornes inconnues qui se connectent |
 | `pendingUnknownChargepoints` | Mettre les bornes inconnues en attente d'approbation admin |
 | `trustProxyProto` | Faire confiance à l'en-tête `X-Forwarded-Proto` (`https` / `wss`) pour reconnaître une connexion WSS terminée en amont par un reverse proxy (ex. Traefik) qui transmet ensuite en WS clair à l'application : la borne est affichée connectée en WSS et les logs l'indiquent. Aucun effet sur l'authentification. À n'activer que derrière un tel proxy — voir [Enforcement des profils de sécurité OCPP](#enforcement-des-profils-de-sécurité-ocpp) |

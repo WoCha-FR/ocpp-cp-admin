@@ -42,17 +42,27 @@ const connectorErrorCooldown = new Map();
 const availabilityDebounceTimers = new Map();
 const pendingOfflineNotifs = new Map();
 
+// Connexions OCPP par adresse IP et par minute (ocpp.wsRateLimitPerMinute, 0 = sans limite).
+// 10 par défaut : les bornes d'un site derrière une même box partagent une adresse publique et se
+// reconnectent toutes ensemble après une coupure de courant.
 const wsRateTracker = new Map();
-const WS_RATE_MAX = 10;
+const WS_RATE_DEFAULT = 10;
 const WS_RATE_WINDOW_MS = 60 * 1000;
 const OCPP_IDENTITY_RE = /^[A-Z0-9_-]{5,45}$/;
 
 // ── Utilitaires ──
+function wsRateLimitPerMinute() {
+  const value = Number(getConfig().ocpp?.wsRateLimitPerMinute);
+  return Number.isFinite(value) && value >= 0 ? value : WS_RATE_DEFAULT;
+}
+
 function checkWsRateLimit(ip) {
+  const max = wsRateLimitPerMinute();
+  if (max === 0) return true;
   const now = Date.now();
   let attempts = wsRateTracker.get(ip) || [];
   attempts = attempts.filter((t) => now - t < WS_RATE_WINDOW_MS);
-  if (attempts.length >= WS_RATE_MAX) {
+  if (attempts.length >= max) {
     wsRateTracker.set(ip, attempts);
     return false;
   }
