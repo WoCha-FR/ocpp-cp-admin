@@ -44,6 +44,7 @@ const {
 } = require('./config');
 const { trad, SUPPORTED_LANGUAGES, i18next } = require('./i18n');
 const tariff = require('./tariff');
+const { sessionEnergyEntries, withSessionBounds } = require('./txChartPoints');
 const {
   mapPurpose,
   normalizeProfileInput,
@@ -2688,11 +2689,10 @@ router.get(
     }
     const values = db.getTransactionValues(tx.chargepoint_id, tx.transaction_id);
 
-    const energie = values && values.energie ? JSON.parse(values.energie) : [];
-    const startUnix = Math.floor(new Date(tx.start_time).getTime() / 1000);
-    if (energie.length === 0 || energie[0].x > startUnix) {
-      energie.unshift({ x: startUnix, offer: null, power: null, energy: 0 });
-    }
+    const energie = withSessionBounds(
+      sessionEnergyEntries(values && values.energie, tx.cost_details),
+      tx
+    );
 
     if (!values)
       return res.json({

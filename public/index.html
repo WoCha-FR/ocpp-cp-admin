@@ -5156,6 +5156,15 @@ function refreshTransactionDetail() {
   }
 }
 
+// Un seul instant sur la courbe (session en cours sans relevé) : l'échelle linéaire inventerait
+// une étendue de plusieurs années ; on borne l'axe de cet instant à maintenant (au moins 1 min).
+function pinSingleInstantAxis(opts, points) {
+  const xs = points.map(p => p.x).filter(x => x != null);
+  if (xs.length === 0 || xs.some(x => x !== xs[0])) return;
+  opts.scales.x.min = xs[0];
+  opts.scales.x.max = Math.max(Math.floor(Date.now() / 1000), xs[0] + 60);
+}
+
 function renderTransactionCharts(data) {
   const lc = getLocaleConfig();
   const timeOpts = {
@@ -5235,6 +5244,7 @@ function renderTransactionCharts(data) {
       opts.scales.y1 = { position: 'right', beginAtZero: true, grid: { drawOnChartArea: false }, title: { display: true, text: 'kWh' }, ticks: { font: { size: 11 } } };
       opts.scales.y.title = { display: true, text: 'kW' };
     }
+    pinSingleInstantAxis(opts, data.energie);
     txDetailCharts.energie = new Chart(ctxE, { type: 'line', data: { datasets }, options: opts });
   } else if (ctxE) {
     ctxE.parentElement.innerHTML = `<p class="text-muted" style="padding:20px;">${t('charts.noEnergy')}</p>`;
@@ -5300,6 +5310,7 @@ function renderTransactionCharts(data) {
     if (hasTension) {
       courantOpts.scales.yV = { position: 'right', beginAtZero: false, grid: { drawOnChartArea: false }, title: { display: true, text: 'V' }, ticks: { font: { size: 11 } } };
     }
+    pinSingleInstantAxis(courantOpts, [...data.courant, ...data.tension]);
     txDetailCharts.courant = new Chart(ctxC, { type: 'line', data: { datasets }, options: courantOpts });
   } else {
     const card = document.getElementById('chartCardCourant');
@@ -5316,6 +5327,7 @@ function renderTransactionCharts(data) {
     socOpts.scales.y.max = 100;
     socOpts.scales.y.title = { display: true, text: '%' };
     socOpts.plugins.legend = { display: false };
+    pinSingleInstantAxis(socOpts, data.soc);
     txDetailCharts.soc = new Chart(ctxS, {
       type: 'line',
       data: {

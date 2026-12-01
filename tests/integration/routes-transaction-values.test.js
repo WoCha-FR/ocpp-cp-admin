@@ -8,6 +8,7 @@ const passport = require('passport');
 const LocalStrategy = require('passport-local').Strategy;
 const Database = require('better-sqlite3');
 const { initNewDatabase } = require('../../src/migrator');
+const { sessionEnergyEntries, withSessionBounds } = require('../../src/txChartPoints');
 
 function createApp() {
   const testDb = new Database(':memory:');
@@ -68,11 +69,10 @@ function createApp() {
       .prepare('SELECT * FROM transactions_values WHERE chargepoint_id = ? AND transaction_id = ?')
       .get(tx.chargepoint_id, tx.transaction_id);
 
-    const energie = values && values.energie ? JSON.parse(values.energie) : [];
-    const startUnix = Math.floor(new Date(tx.start_time).getTime() / 1000);
-    if (energie.length === 0 || energie[0].x > startUnix) {
-      energie.unshift({ x: startUnix, offer: null, power: null, energy: 0 });
-    }
+    const energie = withSessionBounds(
+      sessionEnergyEntries(values && values.energie, tx.cost_details),
+      tx
+    );
 
     if (!values)
       return res.json({
@@ -196,5 +196,90 @@ describe('GET /api/transactions/:id/values — point de départ synthétique', (
     const { rowId } = insertCpAndTx('TX-VAL-1');
     const res = await request(app).get(`/api/transactions/${rowId}/values`);
     expect(res.status).toBe(401);
+  });
+});
+
+describe('GET /api/transactions/:id/values — point de fin synthétique', () => {
+  const STOP_TIME = '2026-09-05T10:30:00.000Z';
+  const STOP_UNIX = START_UNIX + 1800;
+
+  // meter_start = 1000 (insertCpAndTx), meter_stop = 6000 → 5 kWh
+  function closeTx(rowId, meterStop = 6000, stopTime = STOP_TIME) {
+    db.prepare('UPDATE transactions SET stop_time = ?, meter_stop = ? WHERE id = ?').run(
+      stopTime,
+      meterStop,
+      rowId
+    );
+  }
+  async function getEnergie(rowId) {
+    const agent = request.agent(app);
+    await loginAsUser(agent);
+    const res = await agent.get(`/api/transactions/${rowId}/values`);
+    expect(res.status).toBe(200);
+    return res.body.energie;
+  }
+
+  it('session close sans relevé : courbe du départ (0) à la fin (meter_stop - meter_start)', async () => {
+    const { rowId } = insertCpAndTx('TX-END-1');
+    closeTx(rowId);
+    expect(await getEnergie(rowId)).toEqual([
+      { x: START_UNIX, offer: null, power: null, energy: 0 },
+      { x: STOP_UNIX, offer: null, power: null, energy: 5000 },
+    ]);
+  });
+
+  it("ajoute le point de fin après le dernier relevé s'il précède l'arrêt", async () => {
+    const { cpId, rowId } = insertCpAndTx('TX-END-2');
+    closeTx(rowId);
+    const entry = { x: START_UNIX + 600, offer: null, power: 7000, energy: 2000 };
+    db.prepare(
+      'INSERT INTO transactions_values (chargepoint_id, transaction_id, energie) VALUES (?, ?, ?)'
+    ).run(cpId, 'TX-END-2', JSON.stringify([entry]));
+    expect(await getEnergie(rowId)).toEqual([
+      { x: START_UNIX, offer: null, power: null, energy: 0 },
+      entry,
+      { x: STOP_UNIX, offer: null, power: null, energy: 5000 },
+    ]);
+  });
+
+  it("n'ajoute rien si un relevé existe à l'arrêt ou après (relevés tardifs)", async () => {
+    const { cpId, rowId } = insertCpAndTx('TX-END-3');
+    closeTx(rowId);
+    const entries = [
+      { x: START_UNIX, offer: null, power: 7000, energy: 0 },
+      { x: STOP_UNIX + 60, offer: null, power: 0, energy: 5200 },
+    ];
+    db.prepare(
+      'INSERT INTO transactions_values (chargepoint_id, transaction_id, energie) VALUES (?, ?, ?)'
+    ).run(cpId, 'TX-END-3', JSON.stringify(entries));
+    expect(await getEnergie(rowId)).toEqual(entries);
+  });
+
+  it("session en cours : pas de point de fin", async () => {
+    const { rowId } = insertCpAndTx('TX-END-4');
+    db.prepare("UPDATE transactions SET status = 'Active' WHERE id = ?").run(rowId);
+    expect(await getEnergie(rowId)).toEqual([
+      { x: START_UNIX, offer: null, power: null, energy: 0 },
+    ]);
+  });
+
+  it('relevés purgés : la courbe vient du détail du coût figé, encadrée du départ', async () => {
+    const { rowId } = insertCpAndTx('TX-END-5');
+    closeTx(rowId);
+    const details = {
+      segments: [
+        { from: START_TIME, to: '2026-09-05T10:10:00.000Z', kwh: 1.5 },
+        { from: '2026-09-05T10:10:00.000Z', to: STOP_TIME, kwh: 3.5 },
+      ],
+    };
+    db.prepare('UPDATE transactions SET cost_details = ? WHERE id = ?').run(
+      JSON.stringify(details),
+      rowId
+    );
+    expect(await getEnergie(rowId)).toEqual([
+      { x: START_UNIX, offer: null, power: null, energy: 0 },
+      { x: START_UNIX + 600, offer: null, power: null, energy: 1500 },
+      { x: STOP_UNIX, offer: null, power: null, energy: 5000 },
+    ]);
   });
 });
