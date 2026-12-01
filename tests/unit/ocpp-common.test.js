@@ -51,6 +51,7 @@ const mockDb = {
   getIdTagByTag: jest.fn(() => null),
   resetChargepointInitialized: jest.fn(),
   clearChargingProfilesByFilter: jest.fn(),
+  remapConnectorsForProtocol: jest.fn(),
 };
 
 jest.mock('../../src/database', () => mockDb);
@@ -770,6 +771,7 @@ describe('ocpp-common — changement de protocole OCPP', () => {
     expect(mockDb.stopTransaction).toHaveBeenCalledWith(10, '101', 5000, expect.any(String), 'PowerLoss', 'server');
     expect(mockDb.stopTransaction).toHaveBeenCalledWith(10, '102', 6000, expect.any(String), 'PowerLoss', 'server');
     expect(mockDb.clearChargingProfilesByFilter).toHaveBeenCalledWith(10, {});
+    expect(mockDb.remapConnectorsForProtocol).toHaveBeenCalledWith(10, '2.0.1');
     expect(mockDb.resetChargepointInitialized).toHaveBeenCalledWith(10);
     expect(mockDb.updateChargepointByIdentity).toHaveBeenCalledWith(
       'CP-SWITCH',
@@ -786,6 +788,7 @@ describe('ocpp-common — changement de protocole OCPP', () => {
 
     expect(mockDb.stopTransaction).toHaveBeenCalledWith(11, '201', 1000, expect.any(String), 'PowerLoss', 'server');
     expect(mockDb.clearChargingProfilesByFilter).toHaveBeenCalledWith(11, {});
+    expect(mockDb.remapConnectorsForProtocol).toHaveBeenCalledWith(11, '1.6');
     expect(mockDb.resetChargepointInitialized).toHaveBeenCalledWith(11);
   });
 
@@ -795,6 +798,7 @@ describe('ocpp-common — changement de protocole OCPP', () => {
     const client = makeVersionedClient('CP-SAME-PROTO', 'ocpp1.6');
     server.emit('client', client);
 
+    expect(mockDb.remapConnectorsForProtocol).not.toHaveBeenCalled();
     expect(mockDb.stopTransaction).not.toHaveBeenCalled();
     expect(mockDb.clearChargingProfilesByFilter).not.toHaveBeenCalled();
     expect(mockDb.resetChargepointInitialized).not.toHaveBeenCalled();

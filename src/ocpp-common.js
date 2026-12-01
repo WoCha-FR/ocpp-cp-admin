@@ -616,6 +616,8 @@ function createOCPPServerBase(options = {}) {
           );
         }
         db.clearChargingProfilesByFilter(cpExisting.id, {});
+        // Connecteurs : clé (EVSE, connecteur) en 2.0.1, connecteur seul en 1.6
+        db.remapConnectorsForProtocol(cpExisting.id, ocppVersion);
         db.resetChargepointInitialized(cpExisting.id);
         logger.info(
           `[${identity}] State reset for protocol change — InitSeq will re-run on BootNotification`

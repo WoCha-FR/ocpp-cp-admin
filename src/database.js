@@ -1415,6 +1415,66 @@ function getConnectorsByChargepoint(chargepointId) {
     .all(chargepointId);
 }
 
+// Changement de version OCPP d'une borne : les connecteurs n'ont pas la même clé en 1.6
+// (evse_id NULL, connector_id) et en 2.0.1 (evse_id, connector_id). Sans conversion, les lignes
+// de l'ancienne version restent affichées à côté des nouvelles. Correspondance habituelle :
+// connecteur N (1.6) ↔ EVSE N, connecteur 1 (2.0.1). Les lignes converties gardent nom,
+// puissance et type ; leur statut est remis à Unavailable en attendant les StatusNotification.
+// Les lignes ambiguës (EVSE à plusieurs connecteurs) ou déjà présentes dans la nouvelle version
+// sont supprimées. La table evses n'est pas touchée (noms d'EVSE conservés pour un retour en 2.0.1).
+function remapConnectorsForProtocol(chargepointId, toVersion) {
+  db.transaction(() => {
+    const resetStatus = `cnstatus = 'Unavailable', cnstatus_raw = NULL, meter_value = NULL, updated_at = datetime('now')`;
+    if (toVersion === '2.0.1') {
+      const rows = db
+        .prepare(
+          'SELECT id, connector_id FROM connectors WHERE chargepoint_id = ? AND evse_id IS NULL AND connector_id > 0'
+        )
+        .all(chargepointId);
+      for (const row of rows) {
+        const target = db
+          .prepare(
+            'SELECT id FROM connectors WHERE chargepoint_id = ? AND evse_id = ? AND connector_id = 1'
+          )
+          .get(chargepointId, row.connector_id);
+        if (target) {
+          db.prepare('DELETE FROM connectors WHERE id = ?').run(row.id);
+        } else {
+          db.prepare(
+            `UPDATE connectors SET evse_id = connector_id, connector_id = 1, ${resetStatus} WHERE id = ?`
+          ).run(row.id);
+        }
+      }
+    } else {
+      const rows = db
+        .prepare(
+          `SELECT c.id, c.evse_id, c.connector_id, e.evse_name,
+                  (SELECT COUNT(*) FROM connectors c2
+                    WHERE c2.chargepoint_id = c.chargepoint_id AND c2.evse_id = c.evse_id AND c2.connector_id > 0) AS siblings
+           FROM connectors c
+           LEFT JOIN evses e ON e.chargepoint_id = c.chargepoint_id AND e.evse_id = c.evse_id
+           WHERE c.chargepoint_id = ? AND c.evse_id IS NOT NULL`
+        )
+        .all(chargepointId);
+      for (const row of rows) {
+        const target = db
+          .prepare(
+            'SELECT id FROM connectors WHERE chargepoint_id = ? AND evse_id IS NULL AND connector_id = ?'
+          )
+          .get(chargepointId, row.evse_id);
+        if (row.connector_id !== 1 || row.siblings !== 1 || target) {
+          db.prepare('DELETE FROM connectors WHERE id = ?').run(row.id);
+        } else {
+          db.prepare(
+            `UPDATE connectors SET connector_id = evse_id, evse_id = NULL,
+               connector_name = COALESCE(connector_name, ?), ${resetStatus} WHERE id = ?`
+          ).run(row.evse_name || null, row.id);
+        }
+      }
+    }
+  })();
+}
+
 function getConnectorsByChargepoints(chargepointIds) {
   if (!chargepointIds.length) return new Map();
   const placeholders = chargepointIds.map(() => '?').join(',');
@@ -3993,6 +4053,7 @@ module.exports = {
   getConnectorById,
   getConnectorsByChargepoint,
   getConnectorsByChargepoints,
+  remapConnectorsForProtocol,
   getConnectorByChargepointAndId,
   getAllConnectorsGrouped,
   updateConnectorFields,

@@ -1102,6 +1102,94 @@ describe('database — upsertConnector composite evse_id + connector_id', () => 
   });
 });
 
+// ── remapConnectorsForProtocol — changement de version OCPP (TX-23) ──
+describe('database — remapConnectorsForProtocol', () => {
+  let cpId;
+  const rows = () => db.getConnectorsByChargepoint(cpId);
+
+  beforeAll(() => {
+    db.upsertChargepoint('CP-REMAP', {});
+    cpId = db.getChargepointByIdentity('CP-REMAP').id;
+  });
+
+  it('1.6 → 2.0.1 : le connecteur N devient EVSE N connecteur 1, réglages conservés', () => {
+    const c = db.upsertConnector(cpId, 1, 'Available', 'NoError', null, null, null);
+    db.updateConnectorFields(c.id, { connector_name: 'Prise A', connector_power: 22000, connector_type: 'Type2' });
+    db.updateConnectorMeterValue(cpId, 1, 1500);
+    db.remapConnectorsForProtocol(cpId, '2.0.1');
+    const list = rows();
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({
+      id: c.id,
+      evse_id: 1,
+      connector_id: 1,
+      connector_name: 'Prise A',
+      connector_power: 22000,
+      connector_type: 'Type2',
+      cnstatus: 'Unavailable',
+      meter_value: null,
+    });
+  });
+
+  it('retour en 1.6 : une seule ligne (NULL, 1), nom conservé', () => {
+    db.upsertConnector(cpId, 1, 'Available', 'NoError', null, null, null, 1, 'Available');
+    db.remapConnectorsForProtocol(cpId, '1.6');
+    const list = rows();
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({ evse_id: null, connector_id: 1, connector_name: 'Prise A' });
+    // la StatusNotification 1.6 suivante met à jour cette ligne, sans en créer une autre
+    db.upsertConnector(cpId, 1, 'Available', 'NoError', null, null, null);
+    expect(rows()).toHaveLength(1);
+  });
+
+  it('passage en 1.6 : le nom de l’EVSE sert de nom de connecteur s’il n’en a pas', () => {
+    db.upsertChargepoint('CP-REMAP-EVSE', {});
+    const id = db.getChargepointByIdentity('CP-REMAP-EVSE').id;
+    db.upsertEvse(id, 2, 'Available');
+    db.updateEvseName(id, 2, 'Borne gauche');
+    db.upsertConnector(id, 1, 'Available', 'NoError', null, null, null, 2);
+    db.remapConnectorsForProtocol(id, '1.6');
+    const list = db.getConnectorsByChargepoint(id);
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({ evse_id: null, connector_id: 2, connector_name: 'Borne gauche' });
+  });
+
+  it('doublon déjà présent (ancien changement de version) : la ligne de l’ancienne version est supprimée', () => {
+    db.upsertConnector(cpId, 1, 'Available', 'NoError', null, null, null, 1); // reste d'un passage en 2.0.1
+    expect(rows()).toHaveLength(2);
+    db.remapConnectorsForProtocol(cpId, '1.6');
+    const list = rows();
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({ evse_id: null, connector_id: 1, connector_name: 'Prise A' });
+
+    db.remapConnectorsForProtocol(cpId, '2.0.1');
+    db.upsertConnector(cpId, 1, 'Available', 'NoError', null, null, null); // reste d'un passage en 1.6
+    db.remapConnectorsForProtocol(cpId, '2.0.1');
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0]).toMatchObject({ evse_id: 1, connector_id: 1, connector_name: 'Prise A' });
+  });
+
+  it('passage en 1.6 : les EVSE à plusieurs connecteurs (cas ambigu) sont supprimés', () => {
+    db.upsertChargepoint('CP-REMAP-MULTI', {});
+    const id = db.getChargepointByIdentity('CP-REMAP-MULTI').id;
+    db.upsertConnector(id, 1, 'Available', 'NoError', null, null, null, 1);
+    db.upsertConnector(id, 2, 'Available', 'NoError', null, null, null, 1);
+    db.upsertConnector(id, 1, 'Available', 'NoError', null, null, null, 2);
+    db.remapConnectorsForProtocol(id, '1.6');
+    const list = db.getConnectorsByChargepoint(id);
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({ evse_id: null, connector_id: 2 });
+  });
+
+  it('ne touche pas aux connecteurs des autres bornes', () => {
+    db.upsertChargepoint('CP-REMAP-OTHER', {});
+    const other = db.getChargepointByIdentity('CP-REMAP-OTHER').id;
+    db.upsertConnector(other, 1, 'Charging', 'NoError', null, null, null);
+    db.remapConnectorsForProtocol(cpId, '2.0.1');
+    expect(db.getConnectorsByChargepoint(other)[0]).toMatchObject({ evse_id: null, cnstatus: 'Charging' });
+  });
+});
+
 // ── resetConnectorsByChargepoint ──
 describe('database — resetConnectorsByChargepoint', () => {
   let cpId;
