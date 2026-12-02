@@ -2394,9 +2394,18 @@ function upsertChargepointConfig(chargepointId, key, value, readonly, isOverride
   }
 }
 
+// Relevé GetConfiguration de la borne. Une clé verrouillée (override) garde sa valeur : c'est la
+// valeur voulue, que la séquence d'initialisation renvoie si la borne a autre chose
 function bulkUpsertChargepointConfig(chargepointId, configurationKeys) {
   const upsert = db.transaction((keys) => {
     for (const item of keys) {
+      const existing = getChargepointConfigByKey(chargepointId, item.key);
+      if (existing?.is_override) {
+        db.prepare(
+          `UPDATE chargepoint_config SET readonly = ?, updated_at = datetime('now') WHERE id = ?`
+        ).run(item.readonly ? 1 : 0, existing.id);
+        continue;
+      }
       upsertChargepointConfig(chargepointId, item.key, item.value || null, item.readonly);
     }
     // Mettre à jour les feat_* si SupportedFeatureProfiles est présent
@@ -3283,6 +3292,43 @@ function upsertChargepointVariable(
       connectorId
     );
   }
+}
+
+// Relevé NotifyReport de la borne. Une variable verrouillée (override) garde sa valeur : c'est la
+// valeur voulue, que la séquence d'initialisation renvoie si la borne a autre chose
+function upsertReportedChargepointVariable(
+  chargepointId,
+  component,
+  variable,
+  attribute,
+  value,
+  readonly = 0,
+  instance = '',
+  evseId = 0,
+  connectorId = 0
+) {
+  const existing = db
+    .prepare(
+      'SELECT id, is_override FROM chargepoint_variables WHERE chargepoint_id = ? AND component = ? AND variable = ? AND attribute = ? AND instance = ? AND evse_id = ? AND connector_id = ?'
+    )
+    .get(chargepointId, component, variable, attribute || 'Actual', instance, evseId, connectorId);
+  if (existing?.is_override) {
+    db.prepare(
+      "UPDATE chargepoint_variables SET readonly = ?, updated_at = datetime('now') WHERE id = ?"
+    ).run(readonly, existing.id);
+    return;
+  }
+  upsertChargepointVariable(
+    chargepointId,
+    component,
+    variable,
+    attribute,
+    value,
+    readonly,
+    instance,
+    evseId,
+    connectorId
+  );
 }
 
 // ── Error Events ──
@@ -4193,6 +4239,7 @@ module.exports = {
   getEvsesByChargepoint,
   updateEvseName,
   upsertChargepointVariable,
+  upsertReportedChargepointVariable,
   getChargepointVariableByKey,
   setChargepointVariableOverride,
   getChargepointOverrideVariables,

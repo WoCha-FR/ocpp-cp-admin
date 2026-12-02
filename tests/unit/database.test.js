@@ -1511,6 +1511,29 @@ describe('database — Error Events', () => {
     expect(e.info).toBe('Ground fault detected');
   });
 
+  it('CONF-21 — un relevé de la borne ne remplace pas une valeur verrouillée', () => {
+    db.upsertChargepointConfig(cpId, 'LockedKey', 'true', false, true);
+    db.upsertChargepointConfig(cpId, 'FreeKey', '10', false);
+    db.bulkUpsertChargepointConfig(cpId, [
+      { key: 'LockedKey', value: 'false', readonly: false },
+      { key: 'FreeKey', value: '20', readonly: false },
+    ]);
+    expect(db.getChargepointConfigByKey(cpId, 'LockedKey')).toMatchObject({ value: 'true', is_override: 1 });
+    expect(db.getChargepointConfigByKey(cpId, 'FreeKey').value).toBe('20');
+    // « Modifier » sur une clé verrouillée change toujours la valeur
+    db.upsertChargepointConfig(cpId, 'LockedKey', 'false', false, true);
+    expect(db.getChargepointConfigByKey(cpId, 'LockedKey').value).toBe('false');
+
+    db.upsertChargepointVariable(cpId, 'AuthCtrlr', 'AuthorizeRemoteStart', 'Actual', 'true');
+    db.setChargepointVariableOverride(cpId, 'AuthCtrlr', 'AuthorizeRemoteStart', 'Actual', true);
+    db.upsertReportedChargepointVariable(cpId, 'AuthCtrlr', 'AuthorizeRemoteStart', 'Actual', 'false');
+    db.upsertReportedChargepointVariable(cpId, 'AuthCtrlr', 'Enabled', 'Actual', 'true');
+    expect(db.getChargepointVariableByKey(cpId, 'AuthCtrlr', 'AuthorizeRemoteStart')).toMatchObject({ value: 'true', is_override: 1 });
+    expect(db.getChargepointVariableByKey(cpId, 'AuthCtrlr', 'Enabled').value).toBe('true');
+    db.upsertChargepointVariable(cpId, 'AuthCtrlr', 'AuthorizeRemoteStart', 'Actual', 'false');
+    expect(db.getChargepointVariableByKey(cpId, 'AuthCtrlr', 'AuthorizeRemoteStart').value).toBe('false');
+  });
+
   it('updateErrorEvent complète une entrée sans écraser les champs non fournis', () => {
     const id = db.insertErrorEvent(cpId, 'status_error', {
       ocpp_version: '2.0.1',

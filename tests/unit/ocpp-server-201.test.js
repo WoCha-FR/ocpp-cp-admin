@@ -35,6 +35,7 @@ const mockDb = {
   updateChargingProfileStatus: jest.fn(),
   markChargepointInitialized: jest.fn(),
   upsertChargepointVariable: jest.fn(),
+  upsertReportedChargepointVariable: jest.fn(),
   updateChargepointFeatures201: jest.fn(),
   activateReservationByConnector: jest.fn(),
   expireActiveReservationByConnector: jest.fn(),
@@ -1855,7 +1856,7 @@ describe('ocpp-server-201 — NotifyReport', () => {
     expect(result).toEqual({});
   });
 
-  it('calls upsertChargepointVariable for each report entry', () => {
+  it('calls upsertReportedChargepointVariable for each report entry', () => {
     client._handlers['NotifyReport']({
       seqNo: 0,
       tbc: true,
@@ -1867,7 +1868,7 @@ describe('ocpp-server-201 — NotifyReport', () => {
         },
       ],
     });
-    expect(mockDb.upsertChargepointVariable).toHaveBeenCalledWith(
+    expect(mockDb.upsertReportedChargepointVariable).toHaveBeenCalledWith(
       1, 'OCPPCommCtrlr', 'HeartbeatInterval', 'Actual', '300', 0, '', 0, 0
     );
   });
@@ -1884,7 +1885,7 @@ describe('ocpp-server-201 — NotifyReport', () => {
         },
       ],
     });
-    expect(mockDb.upsertChargepointVariable).toHaveBeenCalledWith(
+    expect(mockDb.upsertReportedChargepointVariable).toHaveBeenCalledWith(
       1, 'SecurityCtrlr', 'CertificateEntries', 'Actual', '5', 1, '', 0, 0
     );
   });
@@ -1901,12 +1902,12 @@ describe('ocpp-server-201 — NotifyReport', () => {
         },
       ],
     });
-    expect(mockDb.upsertChargepointVariable).toHaveBeenCalledWith(
+    expect(mockDb.upsertReportedChargepointVariable).toHaveBeenCalledWith(
       1, 'OCPPCommCtrlr', 'HeartbeatInterval', 'Actual', '60', 0, '', 0, 0
     );
   });
 
-  it('passes variable.instance to upsertChargepointVariable', () => {
+  it('passes variable.instance to upsertReportedChargepointVariable', () => {
     client._handlers['NotifyReport']({
       seqNo: 0,
       tbc: false,
@@ -1918,12 +1919,12 @@ describe('ocpp-server-201 — NotifyReport', () => {
         },
       ],
     });
-    expect(mockDb.upsertChargepointVariable).toHaveBeenCalledWith(
+    expect(mockDb.upsertReportedChargepointVariable).toHaveBeenCalledWith(
       1, 'DeviceDataCtrlr', 'BytesPerMessage', 'Actual', '1024', 0, 'GetReport', 0, 0
     );
   });
 
-  it('passes component.evse.id to upsertChargepointVariable', () => {
+  it('passes component.evse.id to upsertReportedChargepointVariable', () => {
     client._handlers['NotifyReport']({
       seqNo: 0,
       tbc: false,
@@ -1935,12 +1936,12 @@ describe('ocpp-server-201 — NotifyReport', () => {
         },
       ],
     });
-    expect(mockDb.upsertChargepointVariable).toHaveBeenCalledWith(
+    expect(mockDb.upsertReportedChargepointVariable).toHaveBeenCalledWith(
       1, 'Connector', 'AvailabilityState', 'Actual', 'Available', 0, '', 1, 0
     );
   });
 
-  it('passes component.evse.connectorId to upsertChargepointVariable', () => {
+  it('passes component.evse.connectorId to upsertReportedChargepointVariable', () => {
     client._handlers['NotifyReport']({
       seqNo: 0,
       tbc: false,
@@ -1952,12 +1953,12 @@ describe('ocpp-server-201 — NotifyReport', () => {
         },
       ],
     });
-    expect(mockDb.upsertChargepointVariable).toHaveBeenCalledWith(
+    expect(mockDb.upsertReportedChargepointVariable).toHaveBeenCalledWith(
       1, 'Connector', 'AvailabilityState', 'Actual', 'Available', 0, '', 1, 2
     );
   });
 
-  it('calls upsertChargepointVariable for multiple attributes on one variable', () => {
+  it('calls upsertReportedChargepointVariable for multiple attributes on one variable', () => {
     client._handlers['NotifyReport']({
       seqNo: 0,
       tbc: false,
@@ -1972,7 +1973,7 @@ describe('ocpp-server-201 — NotifyReport', () => {
         },
       ],
     });
-    expect(mockDb.upsertChargepointVariable).toHaveBeenCalledTimes(2);
+    expect(mockDb.upsertReportedChargepointVariable).toHaveBeenCalledTimes(2);
   });
 
   it('does NOT broadcast config_refreshed when tbc=true (more batches coming)', () => {
@@ -2009,7 +2010,7 @@ describe('ocpp-server-201 — NotifyReport', () => {
         { component: { name: 'C' }, variable: null, variableAttribute: [{ type: 'Actual', value: '1' }] },
       ],
     });
-    expect(mockDb.upsertChargepointVariable).not.toHaveBeenCalled();
+    expect(mockDb.upsertReportedChargepointVariable).not.toHaveBeenCalled();
   });
 });
 
@@ -2179,6 +2180,74 @@ describe('ocpp-server-201 — BootNotification init sequence', () => {
     expect(values).toEqual(['EVConnectionTimeOut=30', 'HeartbeatInterval=120']);
     mockDb.getChargepointVariableByKey.mockReset();
     mockDb.getChargepointOverrideVariables.mockReturnValue([]);
+  });
+
+  describe('CONF-21 — comparaison au relevé de la borne', () => {
+    const locked = { component: 'AuthCtrlr', variable: 'AuthorizeRemoteStart', attribute: 'Actual', value: 'true', instance: '', evse_id: 0, connector_id: 0 };
+    const reportOf = (value) => [{
+      component: { name: 'AuthCtrlr' },
+      variable: { name: 'AuthorizeRemoteStart' },
+      variableAttribute: [{ type: 'Actual', value, mutability: 'ReadWrite' }],
+    }];
+
+    async function runInit(reportData) {
+      client._handlers['BootNotification']({ chargingStation: { vendorName: 'X' } });
+      await new Promise((resolve) => setImmediate(resolve));
+      const gbCall = client.call.mock.calls.find(([m]) => m === 'GetBaseReport');
+      if (gbCall && reportData) {
+        client._handlers['NotifyReport']({ requestId: gbCall[1].requestId, seqNo: 0, tbc: false, reportData });
+      }
+      await new Promise((resolve) => setImmediate(resolve));
+      await new Promise((resolve) => setImmediate(resolve));
+      return client.call.mock.calls
+        .filter(([m]) => m === 'SetVariables')
+        .map(([, p]) => `${p.setVariableData[0].variable.name}=${p.setVariableData[0].attributeValue}`);
+    }
+
+    beforeEach(() => {
+      mockDb.getEnabledInitialChargepointVariables.mockReturnValue([]);
+      mockDb.getChargepointOverrideVariables.mockReturnValue([locked]);
+      client.call.mockImplementation(async (method) =>
+        method === 'GetBaseReport' ? { status: 'Accepted' } : { setVariableResult: [{ attributeStatus: 'Accepted' }] }
+      );
+    });
+
+    afterEach(() => {
+      mockDb.getChargepointOverrideVariables.mockReturnValue([]);
+      mockDb.getChargepointVariableByKey.mockReset();
+      client.call.mockReset();
+      client.call.mockResolvedValue({});
+    });
+
+    it('étape 5 : la borne a déjà la valeur verrouillée → rien envoyé', async () => {
+      expect(await runInit(reportOf('true'))).toEqual([]);
+    });
+
+    it('étape 5 : la borne a une autre valeur → valeur verrouillée renvoyée', async () => {
+      expect(await runInit(reportOf('false'))).toEqual(['AuthorizeRemoteStart=true']);
+    });
+
+    it('le relevé passe par upsertReportedChargepointVariable (verrou préservé en base)', async () => {
+      await runInit(reportOf('false'));
+      expect(mockDb.upsertReportedChargepointVariable).toHaveBeenCalledWith(
+        1, 'AuthCtrlr', 'AuthorizeRemoteStart', 'Actual', 'false', 0, '', 0, 0
+      );
+      expect(mockDb.upsertChargepointVariable).not.toHaveBeenCalledWith(
+        1, 'AuthCtrlr', 'AuthorizeRemoteStart', 'Actual', 'false', 0, '', 0, 0
+      );
+    });
+
+    it('étape 4 : la borne a déjà la valeur globale → pas de SetVariables', async () => {
+      mockDb.getChargepointOverrideVariables.mockReturnValue([]);
+      mockDb.getEnabledInitialChargepointVariables.mockReturnValue([
+        { component: 'TxCtrlr', variable: 'EVConnectionTimeOut', attribute: 'Actual', value: '30' },
+        { component: 'TxCtrlr', variable: 'StopTxOnInvalidId', attribute: 'Actual', value: 'true' },
+      ]);
+      mockDb.getChargepointVariableByKey.mockImplementation((_cp, _c, variable) =>
+        variable === 'EVConnectionTimeOut' ? { value: '30', is_override: 0 } : { value: 'false', is_override: 0 }
+      );
+      expect(await runInit([])).toEqual(['StopTxOnInvalidId=true']);
+    });
   });
 
   it('M6 — envoie l’instance de la variable et l’enregistre avec elle', async () => {

@@ -329,10 +329,16 @@ function register16Handlers(client, loggedHandle) {
         }
 
         // Step 3/5 — GetConfiguration
+        // Valeurs relevées sur la borne : la base garde la valeur voulue d'une clé verrouillée,
+        // l'étape 5 compare donc à ce relevé (clé absente = relevé échoué → renvoi)
+        const reported = new Map();
+        const keepReported = (res) => {
+          for (const item of res?.configurationKey ?? []) reported.set(item.key, item.value);
+        };
         if (isSuperseded()) return;
         try {
           logger.debug(`[InitSeq] ${identity} step 3/5 — GetConfiguration (all keys)`);
-          await callClient16(identity, 'GetConfiguration', {});
+          keepReported(await callClient16(identity, 'GetConfiguration', {}));
         } catch (e) {
           logger.warn(
             `[InitSeq] ${identity} GetConfiguration (all keys): ${e.message} — falling back to paginated`
@@ -367,7 +373,7 @@ function register16Handlers(client, loggedHandle) {
               if (isSuperseded()) break;
               const chunk = OCPP16_STANDARD_KEYS.slice(i, i + maxKeys);
               try {
-                await callClient16(identity, 'GetConfiguration', { key: chunk });
+                keepReported(await callClient16(identity, 'GetConfiguration', { key: chunk }));
               } catch (e2) {
                 logger.warn(
                   `[InitSeq] ${identity} GetConfiguration chunk [${i}..${i + maxKeys - 1}]: ${e2.message}`
@@ -425,8 +431,8 @@ function register16Handlers(client, loggedHandle) {
         const overrideConfigs = db.getChargepointOverrideConfigs(cp.id);
         for (const cfg of overrideConfigs) {
           if (isSuperseded()) break;
-          const current = db.getChargepointConfigByKey(cp.id, cfg.key);
-          if (current?.value === cfg.value) continue;
+          // La borne a déjà la valeur verrouillée : rien à renvoyer
+          if (reported.has(cfg.key) && reported.get(cfg.key) === cfg.value) continue;
           try {
             logger.debug(
               `[InitSeq] ${identity} step 5/5 — ChangeConfiguration override ${cfg.key}`

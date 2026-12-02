@@ -2247,6 +2247,8 @@ router.post('/init-config/variables/cascade-all', requireRole('admin'), async (r
         });
         continue;
       }
+      // La borne a déjà la bonne valeur : rien à envoyer (même règle que pour OCPP 1.6)
+      if (existing?.value === v.value) continue;
       if (isOnline) {
         try {
           const result = await callClient(cp.identity, 'SetVariables', {

@@ -260,6 +260,47 @@ describe('ocpp-server-16 — BootNotification', () => {
     expect(client.call).toHaveBeenCalledWith('ClearChargingProfile', {});
   });
 
+  describe('CONF-21 — étape 5 comparée au relevé GetConfiguration', () => {
+    const locked = { key: 'AuthorizeRemoteTxRequests', value: 'true', is_override: 1 };
+
+    async function runInit(reportedValue) {
+      mockDb.getEnabledInitialChargepointConfig.mockReturnValue([]);
+      mockDb.getChargepointOverrideConfigs.mockReturnValue([locked]);
+      // La base garde la valeur verrouillée, quel que soit le relevé
+      mockDb.getChargepointConfigByKey.mockReturnValue(locked);
+      client.call.mockImplementation(async (method) => {
+        if (method === 'GetConfiguration') {
+          return reportedValue === undefined
+            ? {}
+            : { configurationKey: [{ key: 'AuthorizeRemoteTxRequests', value: reportedValue, readonly: false }] };
+        }
+        return { status: 'Accepted' };
+      });
+      mockConnectedClients.set('CP001', client);
+      client._handlers['BootNotification']({ chargePointVendor: 'X' });
+      for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+      return client.call.mock.calls.filter(([m]) => m === 'ChangeConfiguration').map(([, p]) => p);
+    }
+
+    afterEach(() => {
+      mockDb.getChargepointOverrideConfigs.mockReturnValue([]);
+      mockDb.getChargepointConfigByKey.mockReset();
+      client.call.mockReset();
+    });
+
+    it('la borne a déjà la valeur verrouillée → rien envoyé', async () => {
+      expect(await runInit('true')).toEqual([]);
+    });
+
+    it('la borne a une autre valeur → valeur verrouillée renvoyée', async () => {
+      expect(await runInit('false')).toEqual([{ key: 'AuthorizeRemoteTxRequests', value: 'true' }]);
+    });
+
+    it('clé absente du relevé → valeur verrouillée renvoyée', async () => {
+      expect(await runInit(undefined)).toEqual([{ key: 'AuthorizeRemoteTxRequests', value: 'true' }]);
+    });
+  });
+
   it('calls GetConfiguration without params first (happy path, no pagination)', async () => {
     client.call
       .mockResolvedValueOnce({})  // ClearCache

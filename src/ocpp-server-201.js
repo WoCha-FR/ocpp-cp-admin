@@ -111,6 +111,21 @@ function sanitizeText(value, maxLen) {
   return normalized.slice(0, maxLen);
 }
 
+// ── Valeurs relevées par NotifyReport pendant la séquence d'initialisation ──
+// La base garde la valeur voulue d'une variable verrouillée (override) : l'étape 5 compare donc
+// à ce relevé pour ne renvoyer que si la borne a autre chose. identity → Map(clé → valeur)
+const reportedVariables = new Map();
+function reportedVariableKey(component, variable, attribute, instance, evseId, connectorId) {
+  return [
+    component,
+    variable,
+    attribute || 'Actual',
+    instance || '',
+    evseId || 0,
+    connectorId || 0,
+  ].join('|');
+}
+
 // ── Défauts de connecteur 2.0.1 ──
 // StatusNotification n'a pas d'errorCode en 2.0.1 : le code technique arrive dans un NotifyEvent
 // Connector.Problem / EVSE.Problem (techCode), avant ou après le statut Faulted selon la borne.
@@ -592,6 +607,8 @@ function register201Handlers(client, loggedHandle) {
           pendingNotifyReportWaiters.set(`${identity}_${baseReportRequestId}`, resolve);
         });
         let baseReportAccepted = false;
+        const reported = new Map();
+        reportedVariables.set(identity, reported);
         try {
           logger.debug(`[InitSeq201] ${identity} step 3/5 — GetBaseReport`);
           const baseReport = await callClient201(identity, 'GetBaseReport', {
@@ -632,6 +649,8 @@ function register201Handlers(client, loggedHandle) {
           }
         }
         pendingNotifyReportWaiters.delete(`${identity}_${baseReportRequestId}`);
+        // Relevé terminé (ou abandonné) : les NotifyReport suivants ne concernent plus l'init
+        if (reportedVariables.get(identity) === reported) reportedVariables.delete(identity);
 
         // Step 4/4 — SetVariables (application des variables initiales)
         if (isSuperseded()) return;
@@ -641,17 +660,16 @@ function register201Handlers(client, loggedHandle) {
           if (isSuperseded()) break;
           // Variable verrouillée (override) : la valeur globale ne l'écrase pas (l'étape 5/5
           // l'appliquera) — même règle que pour OCPP 1.6
-          if (
-            db.getChargepointVariableByKey(
-              cpSnap.id,
-              v.component,
-              v.variable,
-              v.attribute || 'Actual',
-              v.instance || ''
-            )?.is_override
-          ) {
-            continue;
-          }
+          const current = db.getChargepointVariableByKey(
+            cpSnap.id,
+            v.component,
+            v.variable,
+            v.attribute || 'Actual',
+            v.instance || ''
+          );
+          if (current?.is_override) continue;
+          // La borne a déjà la bonne valeur : rien à envoyer (même règle que pour OCPP 1.6)
+          if (current?.value === v.value) continue;
           try {
             logger.debug(
               `[InitSeq201] ${identity} step 4/5 — SetVariables ${v.component}.${v.variable}`
@@ -699,6 +717,17 @@ function register201Handlers(client, loggedHandle) {
           const overrideVars = db.getChargepointOverrideVariables(cp.id);
           for (const v of overrideVars) {
             if (isSuperseded()) break;
+            // La borne a déjà la valeur verrouillée : rien à renvoyer (variable absente du
+            // relevé = relevé échoué ou incomplet → renvoi)
+            const key = reportedVariableKey(
+              v.component,
+              v.variable,
+              v.attribute,
+              v.instance,
+              v.evse_id,
+              v.connector_id
+            );
+            if (reported.has(key) && reported.get(key) === v.value) continue;
             try {
               logger.debug(
                 `[InitSeq201] ${identity} step 5/5 — SetVariables override ${v.component}.${v.variable}`
@@ -1729,7 +1758,13 @@ function register201Handlers(client, loggedHandle) {
         const attribute = attrProp.type || 'Actual';
         const value = attrProp.value ?? null;
         const readonly = attrProp.mutability === 'ReadOnly' ? 1 : 0;
-        db.upsertChargepointVariable(
+        reportedVariables
+          .get(identity)
+          ?.set(
+            reportedVariableKey(component, variable, attribute, instance, evseId, connectorId),
+            value
+          );
+        db.upsertReportedChargepointVariable(
           cp.id,
           component,
           variable,

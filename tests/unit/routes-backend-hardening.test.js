@@ -182,6 +182,8 @@ describe('Lot C — sécurité : régressions routes', () => {
     expect(cascade).toMatch(/db\.getChargepointVariableByKey\(/);
     expect(cascade).toMatch(/existing\?\.is_override/);
     expect(cascade).toMatch(/reason: 'override'/);
+    // CONF-21 : variable déjà à la bonne valeur sur la borne → ni envoi ni « appliquée » (comme en 1.6)
+    expect(cascade).toMatch(/if \(existing\?\.value === v\.value\) continue;/);
     const apply = routeBlock("'/init-config/chargepoint/:id/apply'", "router.post('/init-config/cascade-all'");
     expect(apply).toMatch(/getChargepointVariableByKey\(\s*cp\.id,\s*v\.component,\s*v\.variable/);
     expect(apply).toMatch(/\?\.is_override/);
