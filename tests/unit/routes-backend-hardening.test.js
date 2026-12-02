@@ -189,6 +189,18 @@ describe('Lot C — sécurité : régressions routes', () => {
     expect(apply).toMatch(/\?\.is_override/);
   });
 
+  it('CONF-24 — GetLog 2.0.1 : requestId entier fourni par le serveur s\'il manque ou n\'est pas entier', () => {
+    const route = routeBlock("'/chargepoints/:id/command'", '// ── Configuration de la borne ──');
+    expect(route).toMatch(/method === 'GetLog' &&\s*!Number\.isInteger\(params\.requestId\)/);
+    expect(route).toMatch(/requestId: Math\.floor\(Math\.random\(\) \* 2147483647\)/);
+  });
+
+  it('CONF-24 — aucun attribut data-on* ne calcule une valeur (littéraux seulement)', () => {
+    const html = fs.readFileSync(path.join(__dirname, '../../public/index.html'), 'utf8');
+    const attrs = html.match(/data-on\w+="[^"]*"/g) || [];
+    expect(attrs.filter((a) => /Math\.|Date\.now|new Date/.test(a))).toEqual([]);
+  });
+
   it('M8 — cascade des clés 1.6 : les bornes 2.0.1 sont exclues', () => {
     const start = src.indexOf("router.post('/init-config/cascade-all'");
     expect(start).toBeGreaterThan(-1);

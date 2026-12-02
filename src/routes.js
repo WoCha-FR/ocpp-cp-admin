@@ -1294,6 +1294,15 @@ router.post(
         callParams = { operationalStatus: type };
         if (id != null && id !== 0) callParams.evse = { id };
       }
+      // GetLog 2.0.1 : requestId obligatoire (entier) et choisi par le CSMS. L'interface ne peut
+      // pas le calculer dans un attribut data-on* (littéraux seulement) : le serveur le fournit
+      if (
+        cp.ocpp_version === '2.0.1' &&
+        method === 'GetLog' &&
+        !Number.isInteger(params.requestId)
+      ) {
+        callParams = { ...params, requestId: Math.floor(Math.random() * 2147483647) };
+      }
       const result = await callClient(cp.identity, method, callParams);
       res.json({ result });
     } catch (e) {
