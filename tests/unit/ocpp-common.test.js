@@ -2103,10 +2103,10 @@ describe('ocpp-common — limite de connexions par adresse IP', () => {
     delete configMock.ocpp.wsRateLimitPerMinute;
   });
 
-  it('60 connexions par minute par défaut, puis refus 429', () => {
-    const codes = attempts(61, `10.40.0.${++ipCounter}`);
-    expect(codes.filter((c) => c === 'ok')).toHaveLength(60);
-    expect(codes[60]).toBe(429);
+  it('10 connexions par minute par défaut, puis refus 429', () => {
+    const codes = attempts(11, `10.40.0.${++ipCounter}`);
+    expect(codes.filter((c) => c === 'ok')).toHaveLength(10);
+    expect(codes[10]).toBe(429);
   });
 
   it('limite réglable', () => {

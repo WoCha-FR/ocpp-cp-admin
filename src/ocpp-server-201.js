@@ -640,6 +640,7 @@ function register201Handlers(client, loggedHandle) {
                   () => reject(new Error('NotifyReport timeout (30s)')),
                   30000
                 );
+                timeoutId.unref();
               }),
             ]);
           } catch (e) {
