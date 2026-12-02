@@ -139,6 +139,8 @@
     "cpPending": "Borne inconnue {{identity}} en attente de validation",
     "diagnosticsUploaded": "Diagnostic uploadé pour {{identity}}",
     "diagnosticsFailed": "Échec de l'upload du diagnostic pour {{identity}}",
+    "firmwareInstalled": "Firmware installé sur {{identity}}",
+    "firmwareFailed": "Échec de la mise à jour firmware sur {{identity}} ({{status}})",
     "strictModeViolation": "{{identity}} : réponse {{method}} non conforme OCPP (champs supplémentaires). Désactivez ocpp.strictMode dans la configuration.",
     "wsDisconnected": "Connexion perdue…",
     "wsReconnecting": "Reconnexion dans {{s}}s…",

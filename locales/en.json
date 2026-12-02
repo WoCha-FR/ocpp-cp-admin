@@ -139,6 +139,8 @@
     "cpPending": "Unknown chargepoint {{identity}} pending validation",
     "diagnosticsUploaded": "Diagnostics uploaded for {{identity}}",
     "diagnosticsFailed": "Diagnostics upload failed for {{identity}}",
+    "firmwareInstalled": "Firmware installed on {{identity}}",
+    "firmwareFailed": "Firmware update failed on {{identity}} ({{status}})",
     "strictModeViolation": "{{identity}}: non-compliant {{method}} response (extra fields). Disable ocpp.strictMode in the configuration.",
     "wsDisconnected": "Connection lost…",
     "wsReconnecting": "Reconnecting in {{s}}s…",

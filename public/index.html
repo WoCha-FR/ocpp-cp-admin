@@ -949,6 +949,15 @@ function handleRealtimeEvent(type, data) {
       if (data.status === 'Uploaded') toast(t('realTime.diagnosticsUploaded', { identity: data.identity }), 'success');
       if (data.status === 'UploadFailed') toast(t('realTime.diagnosticsFailed', { identity: data.identity }), 'error');
       break;
+    case 'firmware_status':
+      // Statuts finaux seulement (mêmes que les mails) ; le firmware est une fonction admin
+      if (!currentUser || currentUser.role !== 'admin') break;
+      if (data.status === 'Installed') {
+        toast(t('realTime.firmwareInstalled', { identity: data.identity }), 'success');
+      } else if (['DownloadFailed', 'InstallationFailed', 'InstallVerificationFailed', 'InvalidSignature'].includes(data.status)) {
+        toast(t('realTime.firmwareFailed', { identity: data.identity, status: data.status }), 'error');
+      }
+      break;
     case 'strict_mode_violation':
       toast(t('realTime.strictModeViolation', { identity: data.identity, method: data.method }), 'warning');
       break;
