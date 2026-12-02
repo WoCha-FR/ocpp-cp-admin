@@ -49,6 +49,7 @@ const mockDb = {
   fulfillReservationByEvseAndIdTag: jest.fn(() => 0),
   updateReservationStatus: jest.fn(),
   insertErrorEvent: jest.fn(),
+  updateErrorEvent: jest.fn(),
   updateConnectorCnstatus: jest.fn(),
   createIdTag: jest.fn(),
   setTransactionIdTag: jest.fn(() => 1),
@@ -74,6 +75,7 @@ const mockConnectedClients = new Map();
 const mockBroadcast = jest.fn();
 const mockTrackRepeatedAuthReject = jest.fn();
 const mockDebounceAvailabilityNotif = jest.fn((identity, connectorId, fn) => fn());
+const mockCheckConnectorErrorCooldown = jest.fn(() => true);
 const mockPendingRemoteStarts = new Map();
 
 jest.mock('../../src/ocpp-common', () => ({
@@ -83,10 +85,16 @@ jest.mock('../../src/ocpp-common', () => ({
   registerCallClientImpl: jest.fn(),
   registerHandlersFn: jest.fn(),
   debounceAvailabilityNotif: mockDebounceAvailabilityNotif,
+  checkConnectorErrorCooldown: mockCheckConnectorErrorCooldown,
   pendingRemoteStarts: mockPendingRemoteStarts,
 }));
 
-const { callClient201, register201Handlers, startSourceFor } = require('../../src/ocpp-server-201');
+const {
+  callClient201,
+  register201Handlers,
+  startSourceFor,
+  _resetRecentFaults,
+} = require('../../src/ocpp-server-201');
 
 function makeLoggedHandle(client) {
   return function loggedHandle(action, handler) {
@@ -109,6 +117,7 @@ beforeEach(() => {
   jest.clearAllMocks();
   mockConnectedClients.clear();
   mockPendingRemoteStarts.clear();
+  _resetRecentFaults();
 });
 
 // ── callClient201 ──
@@ -498,8 +507,10 @@ describe('ocpp-server-201 — StatusNotification', () => {
     expect(mockDb.insertErrorEvent).toHaveBeenCalledWith(
       1,
       'status_error',
-      expect.objectContaining({ ocpp_version: '2.0.1', evse_id: 1 })
+      expect.objectContaining({ ocpp_version: '2.0.1', evse_id: 1, connector_id: 1, status: 'Faulted' })
     );
+    // Le statut n'est pas un code d'erreur : le code arrive par NotifyEvent Problem
+    expect(mockDb.insertErrorEvent.mock.calls[0][2].error_code).toBeUndefined();
     expect(mockBroadcast).toHaveBeenCalledWith('error_event', { chargepoint_id: 1 }, expect.anything());
   });
 
@@ -2750,13 +2761,13 @@ describe('ocpp-server-201 — NotifyEvent', () => {
         eventId: 1, timestamp: '2026-06-05T17:27:23.735Z',
         trigger: 'Alerting', eventNotificationType: 'HardWiredNotification',
         component: { name: 'Connector', evse: { id: 1, connectorId: 1 } },
-        variable: { name: 'Problem' }, actualValue: 'true',
+        variable: { name: 'Tripped' }, actualValue: 'true',
       }],
     });
     expect(mockDb.insertErrorEvent).toHaveBeenCalledWith(1, 'notify_event',
       expect.objectContaining({
         ocpp_version: '2.0.1', evse_id: 1, connector_id: 1,
-        component: 'Connector', variable: 'Problem',
+        component: 'Connector', variable: 'Tripped',
         tech_code: 'Alerting', tech_info: 'HardWiredNotification',
         info: 'true',
       })
@@ -2807,6 +2818,103 @@ describe('ocpp-server-201 — NotifyEvent', () => {
       eventData: [{ trigger: 'Alerting', component: { name: 'X' }, variable: { name: 'Y' } }],
     })).not.toThrow();
     expect(mockDb.insertErrorEvent).not.toHaveBeenCalled();
+  });
+});
+
+// ── Défaut de connecteur 2.0.1 : Faulted + NotifyEvent Problem fusionnés ──
+describe('ocpp-server-201 — défaut connecteur (Faulted + Problem)', () => {
+  const TS = new Date().toISOString();
+  let client;
+  const problem = (actualValue, extra = {}) => ({
+    eventData: [{
+      eventId: 1, timestamp: TS, trigger: 'Alerting', actualValue,
+      techCode: 'PowerMeterFailure', eventNotificationType: 'HardWiredNotification',
+      component: { name: 'Connector', evse: { id: 1, connectorId: 1 } },
+      variable: { name: 'Problem' }, ...extra,
+    }],
+  });
+  const faulted = () => client._handlers['StatusNotification']({
+    evseId: 1, connectorId: 1, connectorStatus: 'Faulted', timestamp: TS,
+  });
+  const connectorErrorNotifs = () =>
+    mockNotifications.emit.mock.calls.filter(([type]) => type === 'connector_error');
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+    client = makeClient('CP001');
+    mockDb.getChargepointByIdentity.mockReturnValue({ id: 1, site_id: 3, cpname: 'Borne', site_name: 'Site' });
+    mockDb.getConnectorByChargepointAndId.mockReturnValue({ cnstatus: 'Available' });
+    mockDb.insertErrorEvent.mockReturnValue(42);
+    register201Handlers(client, makeLoggedHandle(client));
+  });
+
+  afterEach(() => {
+    jest.clearAllTimers();
+    jest.useRealTimers();
+    mockDb.insertErrorEvent.mockReset();
+  });
+
+  it('Problem puis Faulted : une seule entrée Erreur connecteur avec le code technique', () => {
+    client._handlers['NotifyEvent'](problem('true'));
+    faulted();
+    expect(mockDb.insertErrorEvent).toHaveBeenCalledTimes(1);
+    expect(mockDb.insertErrorEvent).toHaveBeenCalledWith(1, 'status_error', expect.objectContaining({
+      ocpp_version: '2.0.1', evse_id: 1, connector_id: 1, error_code: 'PowerMeterFailure',
+    }));
+    expect(mockDb.updateErrorEvent).toHaveBeenCalledWith(42, { status: 'Faulted' });
+    expect(connectorErrorNotifs()).toHaveLength(1);
+    expect(connectorErrorNotifs()[0][1]).toEqual(expect.objectContaining({
+      identity: 'CP001', connector_id: 1, error_code: 'PowerMeterFailure', cp_name: 'Borne',
+    }));
+  });
+
+  it('Faulted puis Problem : l\'entrée Faulted reçoit le code, notification immédiate', () => {
+    faulted();
+    expect(connectorErrorNotifs()).toHaveLength(0);
+    client._handlers['NotifyEvent'](problem('true', { techInfo: 'compteur muet' }));
+    expect(mockDb.insertErrorEvent).toHaveBeenCalledTimes(1);
+    expect(mockDb.updateErrorEvent).toHaveBeenCalledWith(42, {
+      error_code: 'PowerMeterFailure', info: 'compteur muet', connector_id: 1,
+    });
+    expect(connectorErrorNotifs()).toHaveLength(1);
+    jest.advanceTimersByTime(10000);
+    expect(connectorErrorNotifs()).toHaveLength(1);
+  });
+
+  it('Faulted seul : notification Faulted après le délai d\'attente du code', () => {
+    faulted();
+    jest.advanceTimersByTime(4999);
+    expect(connectorErrorNotifs()).toHaveLength(0);
+    jest.advanceTimersByTime(1);
+    expect(connectorErrorNotifs()).toHaveLength(1);
+    expect(connectorErrorNotifs()[0][1]).toEqual(expect.objectContaining({ error_code: 'Faulted', status: 'Faulted' }));
+  });
+
+  it('Problem levé (false / cleared) : rien en base, rien notifié', () => {
+    client._handlers['NotifyEvent'](problem('false', { cleared: true }));
+    client._handlers['NotifyEvent'](problem('true', { cleared: true }));
+    expect(mockDb.insertErrorEvent).not.toHaveBeenCalled();
+    expect(connectorErrorNotifs()).toHaveLength(0);
+  });
+
+  it('Problem pris en compte même en trigger Delta', () => {
+    client._handlers['NotifyEvent'](problem('true', { trigger: 'Delta' }));
+    expect(mockDb.insertErrorEvent).toHaveBeenCalledWith(1, 'status_error',
+      expect.objectContaining({ error_code: 'PowerMeterFailure' }));
+  });
+
+  it('défaut levé puis Faulted : nouvelle entrée', () => {
+    client._handlers['NotifyEvent'](problem('true'));
+    client._handlers['NotifyEvent'](problem('false', { cleared: true }));
+    faulted();
+    expect(mockDb.insertErrorEvent).toHaveBeenCalledTimes(2);
+  });
+
+  it('respecte l\'anti-rebond partagé avec la 1.6', () => {
+    mockCheckConnectorErrorCooldown.mockReturnValueOnce(false);
+    client._handlers['NotifyEvent'](problem('true'));
+    expect(mockCheckConnectorErrorCooldown).toHaveBeenCalledWith('CP001', 1, 'PowerMeterFailure');
+    expect(connectorErrorNotifs()).toHaveLength(0);
   });
 });
 

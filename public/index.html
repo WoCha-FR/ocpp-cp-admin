@@ -5556,7 +5556,7 @@ async function renderErrorEvents(keepState = false) {
               <td class="text-muted" style="white-space:nowrap;">${formatDate(e.created_at)}</td>
               <td>${e.site_name ? escapeHtml(e.site_name) : '<span class="text-muted">-</span>'}</td>
               <td>${e.chargepoint_name ? escapeHtml(e.chargepoint_name) : (e.chargepoint_identity ? escapeHtml(e.chargepoint_identity) : '<span class="text-muted">-</span>')}</td>
-              <td>${e.connector_id != null ? '#' + e.connector_id : (e.evse_id != null ? 'EVSE #' + e.evse_id : '<span class="text-muted">-</span>')}</td>
+              <td>${e.evse_id != null ? 'EVSE #' + e.evse_id + (e.connector_id != null ? ' · #' + e.connector_id : '') : (e.connector_id != null ? '#' + e.connector_id : '<span class="text-muted">-</span>')}</td>
               <td>${eventTypeBadge(e.event_type)}</td>
               <td>${e.error_code ? `<code>${escapeHtml(e.error_code)}</code>` : (e.tech_code ? `<code>${escapeHtml(e.tech_code)}</code>` : '<span class="text-muted">-</span>')}</td>
               <td>${e.vendor_error_code ? escapeHtml(e.vendor_error_code) : '<span class="text-muted">-</span>'}</td>

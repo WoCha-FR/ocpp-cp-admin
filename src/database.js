@@ -3305,29 +3305,45 @@ function insertErrorEvent(
     info,
   } = {}
 ) {
-  db.prepare(
-    `INSERT INTO error_events
+  const result = db
+    .prepare(
+      `INSERT INTO error_events
       (chargepoint_id, ocpp_version, event_type,
        connector_id, status, error_code, vendor_id, vendor_error_code,
        evse_id, component, variable, severity, tech_code, tech_info, info)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    chargepointId,
-    ocpp_version,
-    eventType,
-    connector_id ?? null,
-    status ?? null,
-    error_code ?? null,
-    vendor_id ?? null,
-    vendor_error_code ?? null,
-    evse_id ?? null,
-    component ?? null,
-    variable ?? null,
-    severity ?? null,
-    tech_code ?? null,
-    tech_info ?? null,
-    info ?? null
-  );
+    )
+    .run(
+      chargepointId,
+      ocpp_version,
+      eventType,
+      connector_id ?? null,
+      status ?? null,
+      error_code ?? null,
+      vendor_id ?? null,
+      vendor_error_code ?? null,
+      evse_id ?? null,
+      component ?? null,
+      variable ?? null,
+      severity ?? null,
+      tech_code ?? null,
+      tech_info ?? null,
+      info ?? null
+    );
+  return result.lastInsertRowid;
+}
+
+// Complète une entrée existante (2.0.1 : le défaut Faulted et son code technique arrivent dans
+// deux messages distincts). Seuls les champs fournis (non null) sont modifiés.
+function updateErrorEvent(id, { status, error_code, info, connector_id } = {}) {
+  db.prepare(
+    `UPDATE error_events SET
+       status = COALESCE(?, status),
+       error_code = COALESCE(?, error_code),
+       info = COALESCE(?, info),
+       connector_id = COALESCE(?, connector_id)
+     WHERE id = ?`
+  ).run(status ?? null, error_code ?? null, info ?? null, connector_id ?? null, id);
 }
 
 function getErrorEvents(filters = {}) {
@@ -4169,6 +4185,7 @@ module.exports = {
   resetStateOnStartup,
   resetConnectorsByChargepoint,
   insertErrorEvent,
+  updateErrorEvent,
   getErrorEvents,
   getErrorEventById,
   deleteErrorEvent,

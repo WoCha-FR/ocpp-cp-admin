@@ -8,6 +8,7 @@ const {
   registerCallClientImpl,
   registerHandlersFn,
   debounceAvailabilityNotif,
+  checkConnectorErrorCooldown,
   pendingRemoteStarts,
 } = require('./ocpp-common');
 const {
@@ -108,6 +109,148 @@ function sanitizeText(value, maxLen) {
     .trim();
   if (!normalized) return null;
   return normalized.slice(0, maxLen);
+}
+
+// ── Défauts de connecteur 2.0.1 ──
+// StatusNotification n'a pas d'errorCode en 2.0.1 : le code technique arrive dans un NotifyEvent
+// Connector.Problem / EVSE.Problem (techCode), avant ou après le statut Faulted selon la borne.
+// Les deux sont fusionnés en une seule entrée « Erreur connecteur » (status_error), comme en 1.6.
+const FAULT_MERGE_WINDOW_MS = 60 * 1000;
+const FAULT_NOTIF_DELAY_MS = 5 * 1000; // Faulted sans code : on attend un peu le NotifyEvent
+const recentFaults = new Map(); // `${identity}:${evseId}` → { eventId, connectorId, status, errorCode, info, at, notified, timer }
+
+function getRecentFault(identity, evseId) {
+  const key = `${identity}:${evseId}`;
+  const fault = recentFaults.get(key);
+  if (!fault) return null;
+  if (Date.now() - fault.at > FAULT_MERGE_WINDOW_MS) {
+    if (fault.timer) clearTimeout(fault.timer);
+    recentFaults.delete(key);
+    return null;
+  }
+  return fault;
+}
+
+function clearRecentFault(identity, evseId) {
+  const key = `${identity}:${evseId}`;
+  const fault = recentFaults.get(key);
+  if (fault?.timer) clearTimeout(fault.timer);
+  recentFaults.delete(key);
+}
+
+// Notification connector_error (une seule par défaut, anti-rebond partagé avec la 1.6)
+function notifyConnectorFault(identity, fault) {
+  if (fault.timer) {
+    clearTimeout(fault.timer);
+    fault.timer = null;
+  }
+  if (fault.notified) return;
+  fault.notified = true;
+  const errorCode = fault.errorCode || 'Faulted';
+  if (!checkConnectorErrorCooldown(identity, fault.connectorId, errorCode)) return;
+  const cp = db.getChargepointByIdentity(identity);
+  const connectors = cp ? db.getConnectorsByChargepoint(cp.id) : [];
+  notifications
+    .emit(
+      'connector_error',
+      {
+        identity,
+        connector_id: fault.connectorId,
+        status: fault.status || 'Faulted',
+        error_code: errorCode,
+        info: fault.info || null,
+        cp_name: cp?.cpname ?? null,
+        cn_name:
+          connectors.find((c) => c.connector_id === fault.connectorId)?.connector_name ?? null,
+        site_name: cp?.site_name ?? null,
+      },
+      { siteId: cp?.site_id ?? null }
+    )
+    .catch(() => {});
+}
+
+// StatusNotification Faulted : complète l'entrée créée par un Problem reçu juste avant, sinon
+// crée l'entrée sans code et diffère la notification pour laisser arriver le techCode
+function recordFaultedStatus(identity, cp, evseId, connectorId) {
+  const existing = getRecentFault(identity, evseId);
+  if (existing) {
+    if (existing.status !== 'Faulted') {
+      existing.status = 'Faulted';
+      db.updateErrorEvent(existing.eventId, { status: 'Faulted' });
+    }
+    return false;
+  }
+  const eventId = db.insertErrorEvent(cp.id, 'status_error', {
+    ocpp_version: '2.0.1',
+    evse_id: evseId,
+    connector_id: connectorId,
+    status: 'Faulted',
+  });
+  const fault = {
+    eventId,
+    connectorId,
+    status: 'Faulted',
+    errorCode: null,
+    info: null,
+    at: Date.now(),
+    notified: false,
+    timer: null,
+  };
+  fault.timer = setTimeout(() => notifyConnectorFault(identity, fault), FAULT_NOTIF_DELAY_MS);
+  fault.timer.unref?.();
+  recentFaults.set(`${identity}:${evseId}`, fault);
+  return true;
+}
+
+// NotifyEvent Connector/EVSE.Problem = true : code technique du défaut
+function recordProblemEvent(identity, cp, ev) {
+  const evseId = ev.component.evse.id;
+  const connectorId = ev.component.evse.connectorId ?? null;
+  const errorCode = sanitizeText(ev.techCode, 50);
+  const info = sanitizeText(ev.techInfo, 500);
+  const existing = getRecentFault(identity, evseId);
+  if (existing && !existing.errorCode) {
+    existing.errorCode = errorCode;
+    existing.info = info;
+    db.updateErrorEvent(existing.eventId, {
+      error_code: errorCode,
+      info,
+      connector_id: connectorId,
+    });
+    notifyConnectorFault(identity, existing);
+    return;
+  }
+  if (existing && existing.errorCode === errorCode) return; // même défaut déjà enregistré
+  const eventId = db.insertErrorEvent(cp.id, 'status_error', {
+    ocpp_version: '2.0.1',
+    evse_id: evseId,
+    connector_id: connectorId,
+    component: ev.component.name,
+    variable: ev.variable.name,
+    error_code: errorCode,
+    info,
+  });
+  if (existing?.timer) clearTimeout(existing.timer);
+  const fault = {
+    eventId,
+    connectorId: connectorId ?? 1,
+    status: null,
+    errorCode,
+    info,
+    at: Date.now(),
+    notified: false,
+    timer: null,
+  };
+  recentFaults.set(`${identity}:${evseId}`, fault);
+  notifyConnectorFault(identity, fault);
+}
+
+function isProblemEvent(ev) {
+  return (
+    ev?.variable?.name === 'Problem' &&
+    ['Connector', 'EVSE'].includes(ev.component?.name) &&
+    ev.component?.evse?.id != null
+  );
 }
 
 // idTokenInfo avec cacheExpiryDateTime quand le tag en base a une date d'expiration
@@ -810,12 +953,7 @@ function register201Handlers(client, loggedHandle) {
       }
       if (rawStatus === 'Faulted') {
         logger.warn(`[2.0.1] Connector error on ${identity} EVSE#${evseId}: status=Faulted`);
-        db.insertErrorEvent(cp.id, 'status_error', {
-          ocpp_version: '2.0.1',
-          evse_id: evseId,
-          status: cnstatus,
-          error_code: 'Faulted',
-        });
+        recordFaultedStatus(identity, cp, evseId, connectorDbId);
         broadcast('error_event', { chargepoint_id: cp.id }, cp.site_id ?? null);
       }
     }
@@ -1710,6 +1848,21 @@ function register201Handlers(client, loggedHandle) {
     if (cp) {
       const ALERT_TRIGGERS = new Set(['Alerting', 'Critical']);
       for (const ev of params.eventData ?? []) {
+        // Défaut de connecteur (quel que soit le trigger, souvent Delta) : fusionné avec le
+        // StatusNotification Faulted en une entrée « Erreur connecteur » ; levée = rien en base
+        if (isProblemEvent(ev)) {
+          const active = String(ev.actualValue).toLowerCase() === 'true' && ev.cleared !== true;
+          if (active) {
+            logger.warn(
+              `[2.0.1] Connector problem on ${identity} EVSE#${ev.component.evse.id}: techCode=${ev.techCode ?? ''}`
+            );
+            recordProblemEvent(identity, cp, ev);
+            broadcast('error_event', { chargepoint_id: cp.id }, cp.site_id ?? null);
+          } else {
+            clearRecentFault(identity, ev.component.evse.id);
+          }
+          continue;
+        }
         if (!ALERT_TRIGGERS.has(ev.trigger)) continue;
         db.insertErrorEvent(cp.id, 'notify_event', {
           ocpp_version: '2.0.1',
@@ -1888,4 +2041,10 @@ function register201Handlers(client, loggedHandle) {
 registerHandlersFn('2.0.1', register201Handlers);
 registerCallClientImpl('2.0.1', callClient201);
 
-module.exports = { register201Handlers, callClient201, startSourceFor };
+// Tests uniquement : oublie les défauts en cours de fusion
+function _resetRecentFaults() {
+  for (const fault of recentFaults.values()) if (fault.timer) clearTimeout(fault.timer);
+  recentFaults.clear();
+}
+
+module.exports = { register201Handlers, callClient201, startSourceFor, _resetRecentFaults };

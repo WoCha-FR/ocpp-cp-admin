@@ -1511,6 +1511,22 @@ describe('database — Error Events', () => {
     expect(e.info).toBe('Ground fault detected');
   });
 
+  it('updateErrorEvent complète une entrée sans écraser les champs non fournis', () => {
+    const id = db.insertErrorEvent(cpId, 'status_error', {
+      ocpp_version: '2.0.1',
+      evse_id: 2,
+      status: 'Faulted',
+    });
+    expect(id).toBeGreaterThan(0);
+    db.updateErrorEvent(id, { error_code: 'PowerMeterFailure', info: 'compteur', connector_id: 1 });
+    const e = db.getErrorEvents({ chargepoint_id: cpId }).find((x) => x.id === Number(id));
+    expect(e.status).toBe('Faulted');
+    expect(e.error_code).toBe('PowerMeterFailure');
+    expect(e.info).toBe('compteur');
+    expect(e.connector_id).toBe(1);
+    expect(e.evse_id).toBe(2);
+  });
+
   it('insère un disconnect sans champs optionnels', () => {
     db.insertErrorEvent(cpId, 'disconnect', { ocpp_version: '1.6' });
     const events = db.getErrorEvents({ chargepoint_id: cpId, event_type: 'disconnect' });
