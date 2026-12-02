@@ -6469,8 +6469,14 @@ async function cascadeAllInitConfig() {
     toast(err.message, 'error');
     return;
   }
+  showCascadeResult(result, 'Clé');
+}
+
+// Fenêtre de résultat d'« Appliquer à toutes » (1.6 et 2.0.1) : appliquées, erreurs,
+// ignorées (variable verrouillée sur la borne), bornes hors ligne
+function showCascadeResult(result, keyHeader) {
   const cpCol = `<th>${t('chargepoint.cpIdentity')}</th>`;
-  const keyReasonCols = `<th>Clé</th><th>Raison</th>`;
+  const keyReasonCols = `<th>${escapeHtml(keyHeader)}</th><th>Raison</th>`;
   const sections = [
     {
       labelKey: 'cascadeApplied',
@@ -6488,8 +6494,8 @@ async function cascadeAllInitConfig() {
     },
     {
       labelKey: 'cascadeSkipped',
-      count: result.skipped.length,
-      rows: result.skipped.map(s =>
+      count: (result.skipped || []).length,
+      rows: (result.skipped || []).map(s =>
         `<tr><td>${escapeHtml(s.identity)}</td><td><code>${escapeHtml(s.key)}</code></td><td><span class="badge">${escapeHtml(s.reason ?? '')}</span></td></tr>`
       ).join(''),
       cols: cpCol + keyReasonCols,
@@ -6536,51 +6542,7 @@ async function cascadeAllInitVariables() {
     toast(err.message, 'error');
     return;
   }
-  const cpCol = `<th>${t('chargepoint.cpIdentity')}</th>`;
-  const keyReasonCols = `<th>Variable</th><th>Raison</th>`;
-  const sections = [
-    {
-      labelKey: 'cascadeApplied',
-      count: result.applied.length,
-      rows: null,
-    },
-    {
-      labelKey: 'cascadeErrors',
-      count: result.errors.length,
-      rows: result.errors.map(e =>
-        `<tr><td>${escapeHtml(e.identity)}</td><td><code>${escapeHtml(e.key)}</code></td><td><span class="badge badge-red">${escapeHtml(e.reason ?? '')}</span></td></tr>`
-      ).join(''),
-      cols: cpCol + keyReasonCols,
-      open: true,
-    },
-    {
-      labelKey: 'cascadeQueued',
-      count: result.queued.length,
-      rows: result.queued.map(q => `<tr><td>${escapeHtml(q.identity)}</td></tr>`).join(''),
-      cols: cpCol,
-    },
-  ];
-  const renderSection = ({ labelKey, count, rows, cols, open }) => {
-    const label = `${count} ${t(`initConfig.${labelKey}`)}`;
-    if (!count || !rows) return `<div>${label}</div>`;
-    return `
-    <details ${open ? 'open' : ''} style="margin-top:4px;">
-      <summary style="cursor:pointer;">${label}</summary>
-      <table style="width:100%;margin-top:8px;">
-        <thead><tr>${cols}</tr></thead>
-        <tbody>${rows}</tbody>
-      </table>
-    </details>`;
-  };
-  openModal(`
-    <strong>${t('initConfig.cascadeResultTitle')}</strong>
-    <div style="display:flex;flex-direction:column;gap:4px;margin-top:8px;">
-      ${sections.map(renderSection).join('')}
-    </div>
-    <div class="modal-actions" style="margin-top:16px;">
-      <button class="btn btn-primary" data-onclick="closeModal()">${t('common.close')}</button>
-    </div>
-  `);
+  showCascadeResult(result, 'Variable');
 }
 
 function buildConfigInput(f) {
