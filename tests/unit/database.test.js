@@ -1190,6 +1190,26 @@ describe('database — remapConnectorsForProtocol', () => {
   });
 });
 
+// ── getEvsesByChargepoint — dernière mise à jour ──
+describe('database — getEvsesByChargepoint updated_at', () => {
+  it('renvoie le dernier changement des connecteurs de chaque EVSE', () => {
+    db.upsertChargepoint('CP-EVSE-UPD', {});
+    const id = db.getChargepointByIdentity('CP-EVSE-UPD').id;
+    db.upsertEvse(id, 1, 'Available');
+    db.upsertEvse(id, 2, 'Available');
+    db.upsertConnector(id, 1, 'Available', 'NoError', null, null, null, 1);
+    db.upsertConnector(id, 2, 'Available', 'NoError', null, null, null, 1);
+    const raw = db.getDb();
+    raw.prepare('UPDATE connectors SET updated_at = ? WHERE chargepoint_id = ? AND connector_id = 1').run('2026-01-01 10:00:00', id);
+    raw.prepare('UPDATE connectors SET updated_at = ? WHERE chargepoint_id = ? AND connector_id = 2').run('2026-01-02 10:00:00', id);
+    const evses = db.getEvsesByChargepoint(id);
+    expect(evses.map((e) => [e.evse_id, e.updated_at])).toEqual([
+      [1, '2026-01-02 10:00:00'],
+      [2, null],
+    ]);
+  });
+});
+
 // ── resetConnectorsByChargepoint ──
 describe('database — resetConnectorsByChargepoint', () => {
   let cpId;

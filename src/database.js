@@ -3239,9 +3239,15 @@ function upsertEvse(chargepointId, evseId, status) {
   }
 }
 
+// updated_at : dernier changement d'un connecteur de l'EVSE (la table evses n'a que created_at)
 function getEvsesByChargepoint(chargepointId) {
   return db
-    .prepare('SELECT * FROM evses WHERE chargepoint_id = ? ORDER BY evse_id')
+    .prepare(
+      `SELECT e.*,
+              (SELECT MAX(c.updated_at) FROM connectors c
+                WHERE c.chargepoint_id = e.chargepoint_id AND c.evse_id = e.evse_id) AS updated_at
+       FROM evses e WHERE e.chargepoint_id = ? ORDER BY e.evse_id`
+    )
     .all(chargepointId);
 }
 

@@ -24,6 +24,7 @@
     "error": "Erreur",
     "name": "Nom",
     "date": "Date",
+    "lastUpdate": "Dernière mise à jour",
     "datetime": "Date et heure",
     "status": "État",
     "createdAt": "Créé le",

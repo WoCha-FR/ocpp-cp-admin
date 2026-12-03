@@ -849,6 +849,7 @@ function shouldRefreshDetail(eventType, cpIdentity, cpId) {
   const tabEvents = {
     infos:        ['chargepoint_update', 'status_update', 'chargepoint_connected', 'chargepoint_disconnected', 'chargepoint_meter_update'],
     connecteurs:  ['status_update', 'chargepoint_connected', 'chargepoint_disconnected', 'meter_values'],
+    evses:        ['status_update', 'chargepoint_connected', 'chargepoint_disconnected'],
     transactions: ['transaction_start', 'transaction_stop', 'transaction_updated'],
     logs:         [],
     profiles:     ['chargepoint_connected', 'chargepoint_disconnected'],
@@ -2609,14 +2610,16 @@ async function renderDetailTabEvses(cp) {
     }
     container.innerHTML = `
       <table>
-        <thead><tr><th>EVSE ID</th><th>${t('common.name')}</th><th>${t('common.status')}</th><th>${t('common.date')}</th><th>${t('connectors.cAvailability')}</th><th>Reset</th><th></th></tr></thead>
+        <thead><tr><th>EVSE ID</th><th>${t('common.name')}</th><th>${t('common.status')}</th><th>${t('common.lastUpdate')}</th><th>${t('connectors.cAvailability')}</th><th>Reset</th><th></th></tr></thead>
         <tbody>
           ${evses.map(e => `
             <tr>
               <td class="td-primary">#${e.evse_id}</td>
               <td>${e.evse_name ? escapeHtml(e.evse_name) : '<span class="text-muted">-</span>'}</td>
-              <td><span class="badge ${statusBadgeClass(e.status)}">${escapeHtml(e.status)}</span></td>
-              <td class="td-date">${e.created_at ? formatDateShort(e.created_at) : '-'}</td>
+              <td>${!cp.online || !e.status
+                ? `<span class="badge badge-gray">${t('common.unknown')}</span>`
+                : `<span class="badge ${statusBadgeClass(e.status)}">${escapeHtml(e.status)}</span>`}</td>
+              <td class="td-date">${(e.updated_at || e.created_at) ? formatDateShort(e.updated_at || e.created_at) : '-'}</td>
               <td style="white-space:nowrap">
                 <button class="btn btn-teal btn-sm" ${!cp.online ? `disabled title="${t('chargepoint.cpOffline')}"` : ''} data-onclick="sendCommand(event,${cp.id},'ChangeAvailability',{type:'Operative',evseId:${e.evse_id}})">${t('connectors.cSetAvailable')}</button>
                 <button class="btn btn-orange btn-sm" ${!cp.online ? `disabled title="${t('chargepoint.cpOffline')}"` : ''} data-onclick="sendCommand(event,${cp.id},'ChangeAvailability',{type:'Inoperative',evseId:${e.evse_id}})">${t('connectors.cSetUnavailable')}</button>
