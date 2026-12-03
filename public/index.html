@@ -440,7 +440,16 @@ function sanitizeApiPayload(value) {
 
 // Désactive un bouton pendant une opération async pour éviter les doubles-clics.
 // Usage dans onclick : withBtn(this, asyncFn) ou withBtn(this, () => asyncFn(args))
+// Bouton réellement cliqué. Les clics passent par un écouteur unique sur document
+// (bindDelegatedDataHandlers) : event.currentTarget y vaut document, pas le bouton.
+function eventButton(event) {
+  return event?.target?.closest?.('button') || null;
+}
+
 async function withBtn(btn, asyncFn) {
+  // Seul un bouton est verrouillé : verrouiller document (event.currentTarget) bloquait
+  // en silence toutes les autres commandes tant que la première attendait sa réponse
+  if (!(btn instanceof HTMLButtonElement)) btn = null;
   if (btn && btn.disabled) return;
   if (btn) btn.disabled = true;
   try {
@@ -1928,14 +1937,14 @@ async function generateClientCert(cpId, isRegenerate) {
 }
 
 async function sendCommand(event, cpId, method, params) {
-  await withBtn(event?.currentTarget, async () => {
+  await withBtn(eventButton(event), async () => {
     const result = await api('POST', `/chargepoints/${cpId}/command`, { method, params });
     toast(t('connectors.cCommandResult', { method, result: JSON.stringify(result.result) }), 'success');
   });
 }
 
 async function sendReset201(event, cpId, type, evseId = null) {
-  await withBtn(event?.currentTarget, async () => {
+  await withBtn(eventButton(event), async () => {
     const params = { type, ...(evseId != null ? { evseId: Number(evseId) } : {}) };
     try {
       const result = await api('POST', `/chargepoints/${cpId}/command`, { method: 'Reset', params });
@@ -1950,7 +1959,7 @@ async function sendReset201(event, cpId, type, evseId = null) {
 }
 
 async function reinitializeChargepoint(event, id) {
-  await withBtn(event?.currentTarget, async () => {
+  await withBtn(eventButton(event), async () => {
     await api('POST', `/chargepoints/${id}/reinitialize`);
     toast(t('chargepoint.cpReinitScheduled'), 'success');
   });
