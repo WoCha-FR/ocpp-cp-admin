@@ -441,12 +441,16 @@ function register16Handlers(client, loggedHandle) {
               key: cfg.key,
               value: cfg.value,
             });
+            // Même classement qu'à l'étape 4 : une valeur verrouillée refusée par la borne
+            // n'est pas appliquée, elle doit figurer dans la notification
             if (result?.status === 'RebootRequired') {
               rebootKeys.push(cfg.key);
             } else if (result?.status !== 'Accepted') {
               logger.warn(
                 `[InitSeq] ${identity} Locked ChangeConfiguration ${cfg.key}: ${result?.status}`
               );
+              if (result?.status === 'Rejected') rejectedKeys.push(cfg.key);
+              else notSupportedKeys.push(cfg.key);
             }
           } catch (e) {
             logger.warn(

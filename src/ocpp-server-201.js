@@ -656,7 +656,18 @@ function register201Handlers(client, loggedHandle) {
         // Step 4/4 — SetVariables (application des variables initiales)
         if (isSuperseded()) return;
         const vars = db.getEnabledInitialChargepointVariables();
+        // Résultats à notifier (init_config_result), comme en 1.6 : redémarrage requis, refus,
+        // variable inconnue ou attribut non supporté par la borne
         const rebootVars = [];
+        const rejectedVars = [];
+        const notSupportedVars = [];
+        const classifyResult = (v, status) => {
+          const key = `${v.component}.${v.variable}`;
+          if (status === 'Accepted') return;
+          if (status === 'RebootRequired') rebootVars.push(key);
+          else if (status === 'Rejected') rejectedVars.push(key);
+          else notSupportedVars.push(key);
+        };
         for (const v of vars) {
           if (isSuperseded()) break;
           // Variable verrouillée (override) : la valeur globale ne l'écrase pas (l'étape 5/5
@@ -694,13 +705,12 @@ function register201Handlers(client, loggedHandle) {
                   0,
                   v.instance || ''
                 );
-              if (setResult.attributeStatus === 'RebootRequired')
-                rebootVars.push(`${v.component}.${v.variable}`);
             } else {
               logger.warn(
                 `[InitSeq201] ${identity} SetVariables ${v.component}.${v.variable}: ${setResult?.attributeStatus}`
               );
             }
+            classifyResult(v, setResult?.attributeStatus);
           } catch (e) {
             logger.warn(
               `[InitSeq201] ${identity} SetVariables ${v.component}.${v.variable}: ${e.message}`
@@ -738,8 +748,12 @@ function register201Handlers(client, loggedHandle) {
                 setVariableData: [buildSetVariableData(v)],
               });
               const setResult = result?.setVariableResult?.[0];
-              if (setResult?.attributeStatus === 'RebootRequired')
-                rebootVars.push(`${v.component}.${v.variable}`);
+              if (setResult?.attributeStatus !== 'Accepted') {
+                logger.warn(
+                  `[InitSeq201] ${identity} Locked SetVariables ${v.component}.${v.variable}: ${setResult?.attributeStatus}`
+                );
+              }
+              classifyResult(v, setResult?.attributeStatus);
             } catch (e) {
               logger.warn(
                 `[InitSeq201] ${identity} SetVariables override ${v.component}.${v.variable}: ${e.message}`
@@ -762,13 +776,13 @@ function register201Handlers(client, loggedHandle) {
           return;
         }
 
-        if (rebootVars.length > 0) {
+        if (rebootVars.length > 0 || rejectedVars.length > 0 || notSupportedVars.length > 0) {
           notifications
             .emit('init_config_result', {
               identity,
               rebootKeys: rebootVars,
-              rejectedKeys: [],
-              notSupportedKeys: [],
+              rejectedKeys: rejectedVars,
+              notSupportedKeys: notSupportedVars,
             })
             .catch(() => {});
         }

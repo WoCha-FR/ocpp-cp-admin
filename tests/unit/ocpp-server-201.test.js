@@ -2392,6 +2392,67 @@ describe('ocpp-server-201 — BootNotification init sequence', () => {
     expect(client.call).toHaveBeenCalledWith('SetVariables', expect.anything());
   });
 
+  // Notification « Config initiale » : redémarrage requis, refus et variables non supportées
+  const respondSetVariables = (statusFor) =>
+    client.call.mockImplementation((method, params) => {
+      if (method !== 'SetVariables') return Promise.resolve({});
+      const name = params.setVariableData[0].variable.name;
+      return Promise.resolve({ setVariableResult: [{ attributeStatus: statusFor[name] }] });
+    });
+
+  it('notifie les variables initiales refusées ou inconnues (step 4/5)', async () => {
+    mockDb.getChargepointOverrideVariables.mockReturnValue([]);
+    mockDb.getEnabledInitialChargepointVariables.mockReturnValue([
+      { component: 'OCPPCommCtrlr', variable: 'HeartbeatInterval', attribute: 'Actual', value: '60' },
+      { component: 'TxCtrlr', variable: 'EVConnectionTimeOut', attribute: 'Actual', value: '30' },
+      { component: 'X', variable: 'Inconnue', attribute: 'Actual', value: '1' },
+    ]);
+    respondSetVariables({
+      HeartbeatInterval: 'RebootRequired',
+      EVConnectionTimeOut: 'Rejected',
+      Inconnue: 'UnknownVariable',
+    });
+    client._handlers['BootNotification']({ chargingStation: { vendorName: 'X' } });
+    await flushThroughInit();
+    expect(mockNotifications.emit).toHaveBeenCalledWith('init_config_result', {
+      identity: 'CP001',
+      rebootKeys: ['OCPPCommCtrlr.HeartbeatInterval'],
+      rejectedKeys: ['TxCtrlr.EVConnectionTimeOut'],
+      notSupportedKeys: ['X.Inconnue'],
+    });
+  });
+
+  it('notifie une valeur verrouillée refusée par la borne (step 5/5)', async () => {
+    mockDb.getEnabledInitialChargepointVariables.mockReturnValue([]);
+    mockDb.getChargepointOverrideVariables.mockReturnValue([
+      { component: 'OCPPCommCtrlr', variable: 'WebSocketPingInterval', attribute: 'Actual', value: '30' },
+    ]);
+    respondSetVariables({ WebSocketPingInterval: 'Rejected' });
+    client._handlers['BootNotification']({ chargingStation: { vendorName: 'X' } });
+    await flushThroughInit();
+    expect(mockNotifications.emit).toHaveBeenCalledWith('init_config_result', {
+      identity: 'CP001',
+      rebootKeys: [],
+      rejectedKeys: ['OCPPCommCtrlr.WebSocketPingInterval'],
+      notSupportedKeys: [],
+    });
+  });
+
+  it('aucune notification quand toutes les variables sont acceptées', async () => {
+    mockDb.getEnabledInitialChargepointVariables.mockReturnValue([
+      { component: 'OCPPCommCtrlr', variable: 'HeartbeatInterval', attribute: 'Actual', value: '60' },
+    ]);
+    mockDb.getChargepointOverrideVariables.mockReturnValue([
+      { component: 'OCPPCommCtrlr', variable: 'WebSocketPingInterval', attribute: 'Actual', value: '30' },
+    ]);
+    respondSetVariables({ HeartbeatInterval: 'Accepted', WebSocketPingInterval: 'Accepted' });
+    client._handlers['BootNotification']({ chargingStation: { vendorName: 'X' } });
+    await flushThroughInit();
+    expect(mockNotifications.emit).not.toHaveBeenCalledWith('init_config_result', expect.anything());
+    mockDb.getEnabledInitialChargepointVariables.mockReturnValue([]);
+    mockDb.getChargepointOverrideVariables.mockReturnValue([]);
+  });
+
   it('stoppe la boucle override si déconnecté pendant le step 5/5', async () => {
     mockDb.getChargepointOverrideVariables.mockReturnValue([
       { component: 'TxCtrlr', variable: 'MeterValueSampleInterval', attribute: 'Actual', value: '30' },

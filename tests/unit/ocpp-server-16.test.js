@@ -417,6 +417,34 @@ describe('ocpp-server-16 — BootNotification', () => {
 
     expect(mockNotifications.emit).not.toHaveBeenCalledWith('init_config_result', expect.anything());
   });
+
+  it('emits init_config_result for a locked value rejected or not supported (step 5/5)', async () => {
+    mockDb.getEnabledInitialChargepointConfig.mockReturnValue([]);
+    mockDb.getChargepointOverrideConfigs.mockReturnValue([
+      { key: 'KeyL', value: '1' },
+      { key: 'KeyM', value: '2' },
+    ]);
+
+    client.call
+      .mockResolvedValueOnce({})                                  // ClearCache
+      .mockResolvedValueOnce({})                                  // ClearChargingProfile
+      .mockResolvedValueOnce({})                                  // GetConfiguration {}
+      .mockResolvedValueOnce({ status: 'Rejected' })              // KeyL
+      .mockResolvedValueOnce({ status: 'NotSupported' });         // KeyM
+
+    mockConnectedClients.set('CP001', client);
+
+    client._handlers['BootNotification']({ chargePointVendor: 'X' });
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(mockNotifications.emit).toHaveBeenCalledWith('init_config_result', {
+      identity: 'CP001',
+      rebootKeys: [],
+      rejectedKeys: ['KeyL'],
+      notSupportedKeys: ['KeyM'],
+    });
+    mockDb.getChargepointOverrideConfigs.mockReturnValue([]);
+  });
 });
 
 // ── Heartbeat ──
