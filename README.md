@@ -923,7 +923,7 @@ Each site can have its own **price per kWh grid**. It is used to estimate the sh
 
 ### Configuring a tariff
 
-On the **Sites** page, the **Tariff** button (managers of the site and administrators) opens the editor. A site has a "since the beginning" grid and, when needed, **dated grids** (see [Dated tariffs](#dated-tariffs)). Each grid contains:
+On the **Sites** page, the **Tariff** button (managers of the site and administrators) opens the site's **Tariff** page. A site has a "since the beginning" grid and, when needed, **dated grids** (see [Dated tariffs](#dated-tariffs)): the page lists them as **periods** (start, end, default price, number of slots, status past / in force / upcoming). Choose a period to see its details, then **Edit** opens the editing of that period alone; the currency and time zone are edited separately. Each grid contains:
 
 | Field | Description |
 |---|---|
@@ -946,7 +946,7 @@ Rules:
 
 ### Dated tariffs
 
-- A **dated grid** applies **from its day** (midnight, site time) until the next dated grid; before the first one, the "since the beginning" grid applies. The **+ Dated tariff** button creates a grid from a date, initialized with the grid on display.
+- A **dated grid** applies **from its day** (midnight, site time) until the next dated grid; before the first one, the "since the beginning" grid applies. **+ New period** first asks for the start date, then opens the editing of a copy of the period in force on that date; **Duplicate…** does the same from the chosen period. Each save changes a single period: if the recalculation preview is cancelled, nothing is kept.
 - **A price increase known in advance** (new electricity contract on February 1st…) is entered before its date: it applies by itself to the sessions of that day, nothing is recalculated.
 - A session spanning two grids is split at midnight, each part at the price of its grid.
 - A grid without a default price means "no tariff from this date": a session consuming energy on that day has no cost.

@@ -41,15 +41,21 @@ test('grille datée : jour affiché sans heure (liste des sites et éditeur)', a
   await expect(next).toContainText(/21.11.2099|11.21.2099/);
   await expect(next).not.toContainText(/\d{2}:\d{2}/);
 
-  // Éditeur : grille enregistrée et grille ajoutée, libellés sans heure
-  await row.locator('[data-onclick*="showSiteTariffModal"]').click();
-  const grids = page.locator('#tariffGrids');
-  await expect(grids).toBeVisible({ timeout: 5000 });
+  // Page Tarification : périodes (début et fin calculée) sans heure
+  await row.locator('[data-onclick*="renderSiteTariff"]').click();
+  const rows = page.locator('#tariffGridsTable tbody tr');
+  await expect(rows).toHaveCount(2, { timeout: 5000 });
+  await expect(rows.nth(0)).toContainText(/20.11.2099|11.20.2099/); // veille de la suivante
+  await expect(rows.nth(1)).toContainText(/21.11.2099|11.21.2099/);
+  for (const text of await rows.locator('td:first-child').allTextContents()) {
+    expect(text).not.toMatch(/\d{2}:\d{2}/);
+  }
+
+  // Nouvelle période : titre du modal au jour, sans heure
+  await page.locator('#tariffNewPeriodBtn').click();
   await page.locator('#tariffNewFrom').fill('2099-12-01');
-  await page.locator('[data-onclick="tariffAddGrid()"]').click();
-  const labels = grids.locator('[data-onclick^="tariffSelectGrid"]');
-  await expect(labels).toHaveCount(3);
-  await expect(labels.nth(1)).toContainText(/21.11.2099|11.21.2099/);
-  await expect(labels.nth(2)).toContainText(/01.12.2099|12.01.2099/);
-  for (const text of await labels.allTextContents()) expect(text).not.toMatch(/\d{2}:\d{2}/);
+  await page.locator('#tariffNewNextBtn').click();
+  const title = page.locator('#tariffEditTitle');
+  await expect(title).toContainText(/01.12.2099|12.01.2099/);
+  await expect(title).not.toContainText(/\d{2}:\d{2}/);
 });

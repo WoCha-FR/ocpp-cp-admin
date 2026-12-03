@@ -139,12 +139,13 @@ test.describe.serial('Tarifs datés, corrections et régularisations (lot 4)', (
     const row = page.locator('#pageContent table tbody tr', { hasText: siteName });
     await expect(row).toBeVisible({ timeout: 10000 });
     await expect(row).toContainText(/0[.,]5/); // prochain tarif (2099) annoncé
-    await row.locator('[data-onclick*="showSiteTariffModal"]').click();
-    await expect(page.locator('#tariffGrids')).toBeVisible({ timeout: 5000 });
+    await row.locator('[data-onclick*="renderSiteTariff"]').click();
+    await expect(page.locator('#tariffGridsTable')).toBeVisible({ timeout: 5000 });
+    await page.locator('#tariffNewPeriodBtn').click();
     await page.locator('#tariffNewFrom').fill(sessionDate);
-    await page.locator('[data-onclick="tariffAddGrid()"]').click();
+    await page.locator('#tariffNewNextBtn').click();
     await page.locator('#tariffDefaultPrice').fill('0.3');
-    await page.locator('#modalContent [data-onclick*="saveSiteTariff"]').click();
+    await page.locator('#tariffSaveBtn').click();
     await expect(page.locator('#confirmMessage')).toContainText(/1 session/, { timeout: 5000 });
     await page.locator('#confirmBtnOk').click();
     await expect(page.locator('.toast-success')).toBeVisible({ timeout: 10000 });

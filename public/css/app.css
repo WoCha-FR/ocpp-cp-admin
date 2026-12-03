@@ -394,6 +394,13 @@
     .tariff-day { display: inline-flex; align-items: center; gap: 3px; font-size: 13px; cursor: pointer; }
     .tariff-remove { margin-left: auto; }
     .tariff-freeze-note { margin-top: 12px; font-size: 12px; }
+    /* page Tarification : période sélectionnée, avertissement, erreurs de saisie */
+    .tariff-grid-row { cursor: pointer; }
+    .tariff-grid-row.selected td { background: color-mix(in srgb, var(--primary) 14%, transparent); }
+    .tariff-settings-line { display: flex; flex-wrap: wrap; gap: 8px 24px; }
+    .tariff-selected-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+    .tariff-origin-warning { background: var(--warning-surface); border: 1px solid var(--warning); border-radius: var(--radius); padding: 10px 12px; margin-bottom: 12px; font-size: 13px; }
+    .tariff-field-error { color: var(--danger); font-size: 12px; min-height: 1em; margin: 4px 0; }
     @media (max-width: 640px) {
       .tariff-modal { min-width: 0; }
       .tariff-period-fields { grid-template-columns: 1fr 1fr; }

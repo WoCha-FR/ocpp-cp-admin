@@ -974,7 +974,7 @@ function handleRealtimeEvent(type, data) {
   }
 }
 
-const STATIC_PAGES = new Set(['notifications', 'profile', 'configeditor', 'idtags', 'users', 'sites', 'siteusers', 'admin']);
+const STATIC_PAGES = new Set(['notifications', 'profile', 'configeditor', 'idtags', 'users', 'sites', 'siteusers', 'sitetariff', 'admin']);
 
 function refreshCurrentPage(force = false) {
   if (!force && STATIC_PAGES.has(currentPage)) return;
@@ -1066,6 +1066,7 @@ function navigate(page, silent = false) {
     mytransactions: t('navigation.myTransactions'),
     transactiondetail: t('navigation.transactionDetail'),
     siteusers: t('sites.siteUsers'),
+    sitetariff: t('tariff.button'),
     chargepointdetail: t('navigation.chargepoints'),
     notifications: t('navigation.myNotifications'),
     profile: t('navigation.myProfile'),
@@ -1077,7 +1078,7 @@ function navigate(page, silent = false) {
 
   // Les utilisateurs simples ont leur propre dashboard
   const dashboardRenderer = canManage() ? renderDashboard : renderUserDashboard;
-  const renderers = { dashboard: dashboardRenderer, chargepoints: renderChargepoints, sites: renderSites, siteusers: renderSiteUsers, transactions: renderTransactions, connectors: renderConnectors, mycharge: renderUserDashboard, mytransactions: renderMyTransactions, idtags: renderIdTags, users: renderUsers, notifications: renderNotifications, profile: renderProfile, transactiondetail: refreshTransactionDetail, configeditor: renderConfigEditor, errorevents: renderErrorEvents, admin: renderAdmin };
+  const renderers = { dashboard: dashboardRenderer, chargepoints: renderChargepoints, sites: renderSites, siteusers: renderSiteUsers, sitetariff: () => renderSiteTariff(), transactions: renderTransactions, connectors: renderConnectors, mycharge: renderUserDashboard, mytransactions: renderMyTransactions, idtags: renderIdTags, users: renderUsers, notifications: renderNotifications, profile: renderProfile, transactiondetail: refreshTransactionDetail, configeditor: renderConfigEditor, errorevents: renderErrorEvents, admin: renderAdmin };
   if (renderers[page]) {
     if (!silent) renderPageLoading();
     renderers[page]();
@@ -7386,7 +7387,7 @@ async function renderSites() {
               <td>
                 ${(s.current_price_per_kwh ?? s.default_price_per_kwh) != null ? `<span class="td-meta">${t('tariff.summaryDefault', { price: formatCost(s.current_price_per_kwh ?? s.default_price_per_kwh, s.currency, 4) })}</span>` : `<span class="text-muted">${t('tariff.notConfigured')}</span>`}
                 ${s.next_tariff_from ? `<br /><span class="td-meta">${t('tariff.summaryNext', { date: formatDay(s.next_tariff_from), price: s.next_price_per_kwh != null ? formatCost(s.next_price_per_kwh, s.currency, 4) : t('tariff.notConfigured') })}</span>` : ''}
-                ${isManagedSite && !s.archived_at ? `<button class="btn btn-secondary btn-sm" data-onclick="withBtn(this, () => showSiteTariffModal(${s.id}, ${jsArg(s.sname)}))">💶 ${t('tariff.button')}</button>` : ''}
+                ${isManagedSite && !s.archived_at ? `<button class="btn btn-secondary btn-sm" data-onclick="renderSiteTariff(${s.id}, ${jsArg(s.sname)})">💶 ${t('tariff.button')}</button>` : ''}
               </td>
               <td>
                 ${isManagedSite && !s.archived_at ? `<button class="btn btn-secondary btn-sm" data-onclick="renderSiteUsers(${s.id}, ${jsArg(s.sname)})">\ud83d\udc65 ${t('sites.siteUsersManage')}</button>` : ''}
@@ -7506,10 +7507,14 @@ async function restoreSite(id, name) {
   } catch (err) { toast(err.message, 'error'); }
 }
 
-// ── Tarification du kWh d'un site (managers du site + admin) ──
-// grids[0] : grille « depuis l'origine » ; les suivantes s'appliquent à partir de valid_from.
-// periods désigne les tranches de la grille affichée (grids[current]).
-let tariffEditor = { siteId: null, siteName: '', grids: [], current: 0, periods: [] };
+// ── Tarification du kWh d'un site (page dédiée, managers du site + admin) ──
+// Le tarif est une suite de périodes (grilles) : « depuis l'origine », puis chacune à partir de
+// valid_from (minuit, heure du site). On choisit une période, on la voit, puis on la modifie :
+// chaque enregistrement ne change qu'une période (ou la devise / le fuseau) et renvoie les autres
+// telles qu'enregistrées. Rien n'est gardé si l'enregistrement est annulé.
+let siteTariffContext = { siteId: null, siteName: null, tariff: null, selectedFrom: undefined };
+// Brouillon du modal d'édition : une seule grille (index = rang enregistré, null = nouvelle)
+let tariffEditor = { grid: null, periods: [], index: null, title: '' };
 
 function tariffTimezones() {
   let zones = [];
@@ -7517,30 +7522,175 @@ function tariffTimezones() {
   return zones.includes('UTC') ? zones : ['UTC', ...zones];
 }
 
-async function showSiteTariffModal(siteId, siteName) {
-  const tf = await api('GET', `/sites/${siteId}/tariff`);
-  const grids = (tf.grids || [{ valid_from: null, default_price_per_kwh: tf.default_price_per_kwh, periods: tf.periods }]).map(g => ({
-    valid_from: g.valid_from,
-    defaultPrice: g.default_price_per_kwh != null ? String(g.default_price_per_kwh) : '',
-    periods: g.periods.map(p => ({
+// Jour du site (comme le calcul côté serveur), pas le jour UTC
+function tariffSiteToday(tz) {
+  try { return new Intl.DateTimeFormat('en-CA', { timeZone: tz }).format(new Date()); } catch { return _today(); }
+}
+
+function tariffDayBefore(day) {
+  const [y, m, d] = day.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d - 1)).toISOString().slice(0, 10);
+}
+
+// Grilles triées : « depuis l'origine » d'abord, puis par date
+function tariffSortedGrids(tf) {
+  const grids = tf.grids || [{ valid_from: null, default_price_per_kwh: tf.default_price_per_kwh, periods: tf.periods || [] }];
+  return [...grids].sort((a, b) => (a.valid_from == null ? -1 : b.valid_from == null ? 1 : a.valid_from.localeCompare(b.valid_from)));
+}
+
+// Rang de la période en vigueur un jour donné
+function tariffGridIndexAt(grids, day) {
+  let idx = 0;
+  grids.forEach((g, i) => { if (g.valid_from && g.valid_from <= day) idx = i; });
+  return idx;
+}
+
+// « Depuis l'origine → 20/11/2026 », « 21/11/2026 → 31/12/2026 », « À partir du 01/01/2027 »
+function tariffPeriodLabel(grids, i) {
+  const g = grids[i];
+  const next = grids[i + 1];
+  const end = next ? formatDay(tariffDayBefore(next.valid_from)) : null;
+  if (!g.valid_from) return end ? t('tariff.periodOriginTo', { end }) : t('tariff.gridOrigin');
+  const start = formatDay(g.valid_from);
+  return end ? t('tariff.periodRange', { start, end }) : t('tariff.gridFrom', { date: start });
+}
+
+function tariffDaysLabel(days) {
+  const list = String(days).split(',').map(Number);
+  const key = list.join(',');
+  if (key === '1,2,3,4,5,6,7') return t('tariff.daysAll');
+  if (key === '1,2,3,4,5') return t('tariff.daysWeek');
+  if (key === '6,7') return t('tariff.daysWeekend');
+  return list.map(d => t('tariff.day' + d)).join(', ');
+}
+
+// Grille enregistrée → corps de PUT /sites/:id/tariff
+function tariffGridBody(g) {
+  return {
+    valid_from: g.valid_from ?? null,
+    default_price_per_kwh: g.default_price_per_kwh ?? null,
+    periods: (g.periods || []).map(p => ({
       label: p.label || '',
       days: String(p.days).split(',').map(Number),
       start_time: p.start_time,
       end_time: p.end_time,
-      price: String(p.price_per_kwh),
+      price_per_kwh: p.price_per_kwh,
     })),
-  }));
-  // Grille affichée à l'ouverture : celle en vigueur aujourd'hui
-  // jour du site (comme le calcul côté serveur), pas le jour UTC
-  let today = _today();
-  try { if (tf.timezone) today = new Intl.DateTimeFormat('en-CA', { timeZone: tf.timezone }).format(new Date()); } catch { /* fuseau invalide : jour du navigateur */ }
-  let current = 0;
-  grids.forEach((g, i) => { if (g.valid_from && g.valid_from <= today) current = i; });
-  tariffEditor = { siteId, siteName, grids, current, periods: grids[current].periods };
+  };
+}
+
+async function renderSiteTariff(siteId, siteName) {
+  if (siteId) siteTariffContext = { siteId, siteName, tariff: null, selectedFrom: undefined };
+  const sid = siteTariffContext.siteId;
+  const sname = siteTariffContext.siteName;
+  if (!sid) return navigate('sites');
+
+  currentPage = 'sitetariff';
+  document.getElementById('pageTitle').textContent = t('tariff.title', { site: sname });
+  document.querySelectorAll('.sidebar-nav a').forEach(a => a.classList.toggle('active', a.dataset.page === 'sites'));
+  document.getElementById('topbarActions').innerHTML =
+    `<button class="btn btn-secondary" data-onclick="navigate('sites')">← ${t('sites.siteUserBackToSites')}</button>
+     <button class="btn btn-primary" id="tariffNewPeriodBtn" data-onclick="showTariffNewGridModal(null)">+ ${t('tariff.newPeriod')}</button>`;
+
+  try {
+    const tf = await api('GET', `/sites/${sid}/tariff`);
+    if (currentPage !== 'sitetariff' || siteTariffContext.siteId !== sid) return;
+    siteTariffContext.tariff = tf;
+    renderSiteTariffContent();
+  } catch (err) {
+    document.getElementById('pageContent').innerHTML = `<p class="text-muted">${t('common.error')}: ${escapeHtml(err.message)}</p>`;
+  }
+}
+
+function selectSiteTariffGrid(idx) {
+  const grids = tariffSortedGrids(siteTariffContext.tariff);
+  if (!grids[idx]) return;
+  siteTariffContext.selectedFrom = grids[idx].valid_from ?? null;
+  renderSiteTariffContent();
+}
+
+function renderSiteTariffContent() {
+  const tf = siteTariffContext.tariff;
+  if (!tf) return;
+  const grids = tariffSortedGrids(tf);
+  const cur = tariffGridIndexAt(grids, tariffSiteToday(tf.timezone));
+  let sel = grids.findIndex(g => (g.valid_from ?? null) === siteTariffContext.selectedFrom);
+  if (sel < 0) sel = cur;
+  const g = grids[sel];
+  const price = (v) => v != null ? `${formatCost(v, tf.currency, 4)} /kWh` : `<span class="text-muted">${t('tariff.notConfigured')}</span>`;
+  const state = (i) => i < cur
+    ? `<span class="badge badge-gray">${t('tariff.statePast')}</span>`
+    : i === cur
+      ? `<span class="badge badge-green">${t('tariff.stateCurrent')}</span>`
+      : `<span class="badge badge-blue">${t('tariff.stateFuture')}</span>`;
+
+  const rows = grids.map((gr, i) => `
+    <tr class="tariff-grid-row${i === sel ? ' selected' : ''}" data-onclick="selectSiteTariffGrid(${i})">
+      <td class="td-primary">${i === sel ? '▶ ' : ''}${escapeHtml(tariffPeriodLabel(grids, i))}</td>
+      <td>${price(gr.default_price_per_kwh)}</td>
+      <td>${(gr.periods || []).length}</td>
+      <td>${state(i)}</td>
+    </tr>`).join('');
+
+  const periods = g.periods || [];
+  const periodRows = periods.length === 0
+    ? `<p class="text-muted">${t('tariff.noPeriods')}</p>`
+    : `<table>
+        <thead><tr><th>${t('tariff.label')}</th><th>${t('tariff.days')}</th><th>${t('tariff.hours')}</th><th>${t('tariff.price')}</th></tr></thead>
+        <tbody>${periods.map(p => `
+          <tr>
+            <td>${p.label ? escapeHtml(p.label) : '<span class="text-muted">-</span>'}</td>
+            <td>${escapeHtml(tariffDaysLabel(p.days))}</td>
+            <td class="td-mono">${escapeHtml(p.start_time)} → ${escapeHtml(p.end_time)}</td>
+            <td>${formatCost(p.price_per_kwh, tf.currency, 4)}</td>
+          </tr>`).join('')}
+        </tbody>
+      </table>`;
+
+  document.getElementById('pageContent').innerHTML = `
+    <div class="card">
+      <div class="card-header">
+        <h3>${t('tariff.settings')}</h3>
+        <button class="btn btn-secondary btn-sm" data-onclick="showTariffSettingsModal()">${t('common.edit')}</button>
+      </div>
+      <div class="tariff-settings-line">
+        <span>${t('tariff.currency')} : <strong>${escapeHtml(tf.currency)}</strong></span>
+        <span>${t('tariff.timezone')} : <strong>${escapeHtml(tf.timezone)}</strong></span>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-header"><h3>${t('tariff.periodsTitle')} (${grids.length})</h3></div>
+      <small class="text-muted">${t('tariff.gridsHelp')}</small>
+      <table id="tariffGridsTable" style="margin-top:8px;">
+        <thead><tr><th>${t('tariff.period')}</th><th>${t('tariff.defaultPrice')}</th><th>${t('tariff.periods')}</th><th>${t('tariff.state')}</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+    <div class="card" id="tariffSelectedCard">
+      <div class="card-header">
+        <h3>${t('tariff.selectedTitle', { period: escapeHtml(tariffPeriodLabel(grids, sel)) })}</h3>
+        <div class="tariff-selected-actions">
+          <button class="btn btn-primary btn-sm" id="tariffEditBtn" data-onclick="showTariffGridEditModal(${sel})">${t('common.edit')}</button>
+          <button class="btn btn-secondary btn-sm" id="tariffDuplicateBtn" data-onclick="showTariffNewGridModal(${sel})">${t('tariff.duplicate')}</button>
+          ${g.valid_from ? `<button class="btn btn-danger btn-sm" id="tariffDeleteBtn" data-onclick="withBtn(this, () => deleteTariffGrid(${sel}))">${t('common.delete')}</button>` : ''}
+        </div>
+      </div>
+      <div class="detail-row"><span class="detail-label">${t('tariff.defaultPrice')}</span><span class="detail-value">${price(g.default_price_per_kwh)}</span></div>
+      <h4 class="tariff-periods-title">${t('tariff.periods')}</h4>
+      ${periodRows}
+      <p class="text-muted tariff-freeze-note">${t('tariff.freezeNote')}</p>
+    </div>`;
+}
+
+// Devise et fuseau : communs à toutes les périodes
+function showTariffSettingsModal() {
+  const tf = siteTariffContext.tariff;
+  if (!tf) return;
   openModal(`
   <div class="tariff-modal">
-    <h3>${t('tariff.title', { site: escapeHtml(siteName) })}</h3>
-    <div class="tariff-global">
+    <h3>${t('tariff.settings')}</h3>
+    <small class="text-muted">${t('tariff.settingsHelp')}</small>
+    <div class="tariff-global" style="margin-top:12px;">
       <div class="form-group">
         <label for="tariffCurrency">${t('tariff.currency')}</label>
         <input type="text" id="tariffCurrency" maxlength="3" value="${escapeAttr(tf.currency)}" autocomplete="off" />
@@ -7552,13 +7702,87 @@ async function showSiteTariffModal(siteId, siteName) {
         <datalist id="tariffTimezones">${tariffTimezones().map(z => `<option value="${escapeAttr(z)}"></option>`).join('')}</datalist>
       </div>
     </div>
-    <h4 class="tariff-periods-title">${t('tariff.grids')}</h4>
-    <small class="text-muted">${t('tariff.gridsHelp')}</small>
-    <div id="tariffGrids" class="tariff-grids" style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:8px 0;"></div>
+    <div class="modal-actions">
+      <button class="btn btn-secondary" data-onclick="closeModal()">${t('common.cancel')}</button>
+      <button class="btn btn-primary" data-onclick="withBtn(this, saveTariffSettings)">${t('common.save')}</button>
+    </div>
+  </div>`);
+}
+
+async function saveTariffSettings() {
+  await saveTariffChange({
+    currency: document.getElementById('tariffCurrency').value.trim(),
+    timezone: document.getElementById('tariffTimezone').value.trim(),
+  }, t('tariff.settings'));
+}
+
+// Nouvelle période : la date d'abord, puis l'édition d'une copie (de la période en vigueur à
+// cette date, ou de la période choisie pour « Dupliquer »)
+function showTariffNewGridModal(sourceIndex) {
+  const tf = siteTariffContext.tariff;
+  if (!tf) return;
+  const grids = tariffSortedGrids(tf);
+  const source = sourceIndex == null ? null : tariffPeriodLabel(grids, sourceIndex);
+  openModal(`
+  <div class="tariff-modal">
+    <h3>${source ? t('tariff.duplicateTitle', { period: escapeHtml(source) }) : t('tariff.newPeriod')}</h3>
+    <div class="form-group">
+      <label for="tariffNewFrom">${t('tariff.gridNewFrom')}</label>
+      <input type="date" id="tariffNewFrom" style="max-width:180px;" />
+      <div id="tariffNewFromError" class="tariff-field-error" role="alert"></div>
+      <small class="text-muted">${source ? t('tariff.duplicateHelp', { period: escapeHtml(source) }) : t('tariff.newHelp')}</small>
+    </div>
+    <div class="modal-actions">
+      <button class="btn btn-secondary" data-onclick="closeModal()">${t('common.cancel')}</button>
+      <button class="btn btn-primary" id="tariffNewNextBtn" data-onclick="tariffNewGridNext(${sourceIndex == null ? 'null' : Number(sourceIndex)})">${t('tariff.next')}</button>
+    </div>
+  </div>`);
+}
+
+function tariffNewGridNext(sourceIndex) {
+  const grids = tariffSortedGrids(siteTariffContext.tariff);
+  const from = document.getElementById('tariffNewFrom').value;
+  const errEl = document.getElementById('tariffNewFromError');
+  if (!from) { errEl.textContent = t('tariff.gridDateRequired'); return; }
+  if (grids.some(g => g.valid_from === from)) { errEl.textContent = t('apiErrors.ERR_TARIFF_VALID_FROM_DUPLICATE'); return; }
+  const base = grids[sourceIndex == null ? tariffGridIndexAt(grids, from) : sourceIndex];
+  showTariffGridEditModal(null, { ...tariffGridBody(base), valid_from: from });
+}
+
+// Édition d'une seule période : enregistrée (index) ou nouvelle (newGrid, pas encore enregistrée)
+function showTariffGridEditModal(index, newGrid = null) {
+  const tf = siteTariffContext.tariff;
+  if (!tf) return;
+  const saved = tariffSortedGrids(tf);
+  const grid = newGrid || tariffGridBody(saved[index]);
+  // Libellé de la période telle qu'elle sera (une nouvelle période raccourcit la précédente)
+  const after = newGrid ? tariffSortedGrids({ grids: [...saved, newGrid] }) : saved;
+  const pos = newGrid ? after.indexOf(newGrid) : index;
+  const label = tariffPeriodLabel(after, pos);
+  const title = newGrid ? t('tariff.newTitle', { period: label }) : t('tariff.editTitle', { period: label });
+  tariffEditor = {
+    index: newGrid ? null : index,
+    title,
+    grid: { valid_from: grid.valid_from, defaultPrice: grid.default_price_per_kwh != null ? String(grid.default_price_per_kwh) : '' },
+    periods: grid.periods.map(p => ({
+      label: p.label || '',
+      days: [...p.days],
+      start_time: p.start_time,
+      end_time: p.end_time,
+      price: String(p.price_per_kwh),
+    })),
+  };
+  const originWarning = !grid.valid_from && saved.length > 1
+    ? `<div class="tariff-origin-warning" id="tariffOriginWarning">${t('tariff.originWarning', { date: formatDay(saved[1].valid_from) })}</div>`
+    : '';
+  openModal(`
+  <div class="tariff-modal">
+    <h3 id="tariffEditTitle">${escapeHtml(title)}</h3>
+    ${originWarning}
     <div class="tariff-global">
       <div class="form-group">
         <label for="tariffDefaultPrice">${t('tariff.defaultPrice')}</label>
-        <input type="number" id="tariffDefaultPrice" min="0" step="any" value="${escapeAttr(tariffEditor.grids[tariffEditor.current].defaultPrice)}" />
+        <input type="number" id="tariffDefaultPrice" min="0" step="any" value="${escapeAttr(tariffEditor.grid.defaultPrice)}" />
       </div>
     </div>
     <small class="text-muted">${t('tariff.defaultPriceHelp')}</small>
@@ -7569,59 +7793,9 @@ async function showSiteTariffModal(siteId, siteName) {
     <p class="text-muted tariff-freeze-note">${t('tariff.freezeNote')}</p>
     <div class="modal-actions">
       <button class="btn btn-secondary" data-onclick="closeModal()">${t('common.cancel')}</button>
-      <button class="btn btn-primary" data-onclick="withBtn(this, saveSiteTariff)">${t('common.save')}</button>
+      <button class="btn btn-primary" id="tariffSaveBtn" data-onclick="withBtn(this, saveTariffGridEdit)">${t('common.save')}</button>
     </div>
-  </div>
-`);
-  renderTariffGrids();
-  renderTariffPeriods();
-}
-
-function tariffGridLabel(g) {
-  return g.valid_from ? t('tariff.gridFrom', { date: formatDay(g.valid_from) }) : t('tariff.gridOrigin');
-}
-
-function renderTariffGrids() {
-  const box = document.getElementById('tariffGrids');
-  if (!box) return;
-  const cur = tariffEditor.grids[tariffEditor.current];
-  box.innerHTML = tariffEditor.grids.map((g, i) => `
-    <button type="button" class="btn btn-sm ${i === tariffEditor.current ? 'btn-primary' : 'btn-outline'}" data-onclick="tariffSelectGrid(${i})">${escapeHtml(tariffGridLabel(g))}</button>`).join('') + `
-    <input type="date" id="tariffNewFrom" style="max-width:160px;" aria-label="${escapeAttr(t('tariff.gridNewFrom'))}" />
-    <button type="button" class="btn btn-outline btn-sm" data-onclick="tariffAddGrid()">+ ${t('tariff.gridAdd')}</button>
-    ${cur && cur.valid_from ? `<button type="button" class="btn btn-danger btn-sm" data-onclick="tariffRemoveGrid()">${t('tariff.gridRemove')}</button>` : ''}`;
-}
-
-function tariffSelectGrid(idx) {
-  tariffSyncDraft();
-  tariffEditor.current = idx;
-  tariffEditor.periods = tariffEditor.grids[idx].periods;
-  document.getElementById('tariffDefaultPrice').value = tariffEditor.grids[idx].defaultPrice;
-  renderTariffGrids();
-  renderTariffPeriods();
-}
-
-// Nouvelle grille datée, initialisée avec la grille affichée (cas courant : une hausse de prix)
-function tariffAddGrid() {
-  const from = document.getElementById('tariffNewFrom').value;
-  if (!from) return toast(t('tariff.gridDateRequired'), 'error');
-  tariffSyncDraft();
-  if (tariffEditor.grids.some(g => g.valid_from === from)) return toast(t('apiErrors.ERR_TARIFF_VALID_FROM_DUPLICATE'), 'error');
-  const base = tariffEditor.grids[tariffEditor.current];
-  const grid = { valid_from: from, defaultPrice: base.defaultPrice, periods: base.periods.map(p => ({ ...p, days: [...p.days] })) };
-  tariffEditor.grids.push(grid);
-  tariffEditor.grids.sort((a, b) => (a.valid_from == null ? -1 : b.valid_from == null ? 1 : a.valid_from.localeCompare(b.valid_from)));
-  tariffSelectGrid(tariffEditor.grids.indexOf(grid));
-}
-
-function tariffRemoveGrid() {
-  const cur = tariffEditor.grids[tariffEditor.current];
-  if (!cur || !cur.valid_from) return;
-  tariffEditor.grids.splice(tariffEditor.current, 1);
-  tariffEditor.current = 0;
-  tariffEditor.periods = tariffEditor.grids[0].periods;
-  document.getElementById('tariffDefaultPrice').value = tariffEditor.grids[0].defaultPrice;
-  renderTariffGrids();
+  </div>`);
   renderTariffPeriods();
 }
 
@@ -7657,9 +7831,8 @@ function renderTariffPeriods() {
 
 // Recopie les champs du formulaire dans le brouillon avant tout re-rendu
 function tariffSyncDraft() {
-  const grid = tariffEditor.grids[tariffEditor.current];
   const priceEl = document.getElementById('tariffDefaultPrice');
-  if (grid && priceEl) grid.defaultPrice = priceEl.value;
+  if (tariffEditor.grid && priceEl) tariffEditor.grid.defaultPrice = priceEl.value;
   document.querySelectorAll('#tariffPeriods .tariff-period').forEach(row => {
     const p = tariffEditor.periods[Number(row.dataset.idx)];
     if (!p) return;
@@ -7691,37 +7864,66 @@ function tariffSetDays(idx, preset) {
   renderTariffPeriods();
 }
 
-async function saveSiteTariff() {
+async function saveTariffGridEdit() {
   tariffSyncDraft();
-  const body = {
-    currency: document.getElementById('tariffCurrency').value,
-    timezone: document.getElementById('tariffTimezone').value,
-    grids: tariffEditor.grids.map(g => ({
-      valid_from: g.valid_from,
-      default_price_per_kwh: String(g.defaultPrice).trim() === '' ? null : String(g.defaultPrice).trim(),
-      periods: g.periods.map(p => ({
-        label: p.label,
-        days: p.days,
-        start_time: p.start_time.trim(),
-        end_time: p.end_time.trim(),
-        price_per_kwh: p.price.trim(),
-      })),
+  const draft = {
+    valid_from: tariffEditor.grid.valid_from,
+    default_price_per_kwh: String(tariffEditor.grid.defaultPrice).trim() === '' ? null : String(tariffEditor.grid.defaultPrice).trim(),
+    periods: tariffEditor.periods.map(p => ({
+      label: p.label,
+      days: p.days,
+      start_time: p.start_time.trim(),
+      end_time: p.end_time.trim(),
+      price_per_kwh: p.price.trim(),
     })),
   };
-  const url = `/sites/${tariffEditor.siteId}/tariff`;
+  const grids = tariffSortedGrids(siteTariffContext.tariff).map(tariffGridBody);
+  if (tariffEditor.index == null) grids.push(draft);
+  else grids[tariffEditor.index] = draft;
+  // période affichée après rechargement : celle qui vient d'être enregistrée
+  siteTariffContext.selectedFrom = draft.valid_from ?? null;
+  await saveTariffChange({ grids: tariffSortedGrids({ grids }) }, tariffEditor.title);
+}
+
+async function deleteTariffGrid(index) {
+  const grids = tariffSortedGrids(siteTariffContext.tariff);
+  const g = grids[index];
+  if (!g || !g.valid_from) return;
+  if (!await confirmDialog(t('tariff.deleteConfirm', { period: tariffPeriodLabel(grids, index) }))) return;
+  siteTariffContext.selectedFrom = undefined;
+  await saveTariffChange({ grids: grids.filter((_, i) => i !== index).map(tariffGridBody) }, t('tariff.deleteTitle', { period: tariffPeriodLabel(grids, index) }));
+}
+
+// Enregistre le tarif du site avec une seule modification (`patch`) par rapport à l'état
+// enregistré. Tarif saisi en retard : les sessions déjà clôturées concernées sont recalculées
+// sur confirmation, l'écart ressort en régularisation dans l'export remboursement. Sur refus,
+// rien n'est gardé : le modal se ferme et la page repart de l'état enregistré.
+async function saveTariffChange(patch, changeLabel = '') {
+  const tf = siteTariffContext.tariff;
+  const body = {
+    currency: tf.currency,
+    timezone: tf.timezone,
+    grids: tariffSortedGrids(tf).map(tariffGridBody),
+    ...patch,
+  };
+  const url = `/sites/${siteTariffContext.siteId}/tariff`;
   let saved;
   try {
     saved = await api('PUT', url, body);
   } catch (err) {
-    // Tarif saisi en retard : les sessions déjà clôturées concernées sont recalculées sur
-    // confirmation, l'écart ressort en régularisation dans l'export remboursement
     if (err.code !== 'ERR_TARIFF_RECALC_CONFIRM_REQUIRED' || !err.data?.preview) throw err;
-    if (!await confirmDialog(tariffRecalcMessage(err.data.preview), { confirmText: t('tariff.recalcConfirmBtn') })) return;
+    // la période modifiée est rappelée en tête de l'aperçu
+    const message = (changeLabel ? `${changeLabel}\n\n` : '') + tariffRecalcMessage(err.data.preview);
+    if (!await confirmDialog(message, { confirmText: t('tariff.recalcConfirmBtn') })) {
+      closeModal();
+      return false;
+    }
     saved = await api('PUT', url, { ...body, confirm: true });
   }
   closeModal();
   toast(saved.recalculated ? t('tariff.savedRecalc', { count: saved.recalculated }) : t('tariff.saved'), 'success');
-  renderSites();
+  renderSiteTariff();
+  return true;
 }
 
 function tariffRecalcMessage(preview) {

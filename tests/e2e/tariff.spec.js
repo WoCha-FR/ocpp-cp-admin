@@ -89,14 +89,16 @@ test.describe.serial('Tarification du kWh', () => {
     await page.locator('#navSites').click();
     const row = page.locator('#pageContent table tbody tr', { hasText: siteName });
     await expect(row).toBeVisible({ timeout: 10000 });
-    await expect(row.locator('[data-onclick*="showSiteTariffModal"]')).toBeVisible();
+    await expect(row.locator('[data-onclick*="renderSiteTariff"]')).toBeVisible();
     await expect(row.getByText(/Non configuré|Not configured/)).toBeVisible();
   });
 
   test('refuse une grille dont les tranches se chevauchent', async ({ loggedInPage: page }) => {
     await page.locator('#navSites').click();
     const row = page.locator('#pageContent table tbody tr', { hasText: siteName });
-    await row.locator('[data-onclick*="showSiteTariffModal"]').click();
+    // page Tarification : seule la période d'origine existe, sélectionnée → Modifier
+    await row.locator('[data-onclick*="renderSiteTariff"]').click();
+    await page.locator('#tariffEditBtn').click();
     await expect(page.locator('#tariffDefaultPrice')).toBeVisible({ timeout: 5000 });
 
     await page.fill('#tariffDefaultPrice', '0.30');
@@ -111,17 +113,19 @@ test.describe.serial('Tarification du kWh', () => {
     await periods.nth(1).locator('.tp-end').fill('23:00');
     await periods.nth(1).locator('.tp-price').fill('0.15');
 
-    await page.locator('#modalContent [data-onclick*="saveSiteTariff"]').click();
+    await page.locator('#tariffSaveBtn').click();
     await expect(page.locator('.toast-error')).toContainText(/chevauchent|overlap/, { timeout: 5000 });
     // la modale reste ouverte
     await expect(page.locator('#tariffDefaultPrice')).toBeVisible();
     await page.locator('#modalContent [data-onclick="closeModal()"]').click();
   });
 
-  test('enregistre une grille HP/HC via la modale', async ({ loggedInPage: page }) => {
+  test('enregistre une grille HP/HC via la page Tarification', async ({ loggedInPage: page }) => {
     await page.locator('#navSites').click();
     const row = page.locator('#pageContent table tbody tr', { hasText: siteName });
-    await row.locator('[data-onclick*="showSiteTariffModal"]').click();
+    // page Tarification : seule la période d'origine existe, sélectionnée → Modifier
+    await row.locator('[data-onclick*="renderSiteTariff"]').click();
+    await page.locator('#tariffEditBtn').click();
     await expect(page.locator('#tariffDefaultPrice')).toBeVisible({ timeout: 5000 });
 
     await page.fill('#tariffDefaultPrice', '0.30');
@@ -138,7 +142,7 @@ test.describe.serial('Tarification du kWh', () => {
     await periods.nth(1).locator('.tp-end').fill('06:00');
     await periods.nth(1).locator('.tp-price').fill('0.15');
 
-    await page.locator('#modalContent [data-onclick*="saveSiteTariff"]').click();
+    await page.locator('#tariffSaveBtn').click();
     await expect(page.locator('#tariffDefaultPrice')).toBeHidden({ timeout: 5000 });
 
     const tf = await apiCall(page, 'GET', `/sites/${siteId}/tariff`);
@@ -147,6 +151,7 @@ test.describe.serial('Tarification du kWh', () => {
     expect(tf.body.periods.map((p) => p.label).sort()).toEqual(['HC', 'HP']);
 
     // Le résumé du tarif apparaît dans la liste des sites
+    await page.locator('#navSites').click();
     const updatedRow = page.locator('#pageContent table tbody tr', { hasText: siteName });
     await expect(updatedRow.getByText('/kWh')).toBeVisible({ timeout: 8000 });
   });

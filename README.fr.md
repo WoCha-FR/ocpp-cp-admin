@@ -917,7 +917,7 @@ Chaque site peut disposer de sa propre **grille de prix du kWh**. Elle sert à e
 
 ### Configurer un tarif
 
-Sur la page **Sites**, le bouton **Tarif** (managers du site et administrateurs) ouvre l'éditeur. Un site a une grille « depuis l'origine » et, au besoin, des **grilles datées** (voir [Tarifs datés](#tarifs-datés)). Chaque grille contient :
+Sur la page **Sites**, le bouton **Tarif** (managers du site et administrateurs) ouvre la page **Tarification** du site. Un site a une grille « depuis l'origine » et, au besoin, des **grilles datées** (voir [Tarifs datés](#tarifs-datés)) : la page les liste comme des **périodes** (début, fin, prix par défaut, nombre de tranches, état passée / en vigueur / à venir). On choisit une période pour voir son détail, puis **Modifier** ouvre l'édition de cette seule période ; la devise et le fuseau horaire se modifient à part. Chaque grille contient :
 
 | Champ | Description |
 |---|---|
@@ -940,7 +940,7 @@ Règles :
 
 ### Tarifs datés
 
-- Une **grille datée** s'applique **à partir de son jour** (minuit, heure du site) jusqu'à la grille datée suivante ; avant la première, c'est la grille « depuis l'origine ». Le bouton **+ Tarif daté** crée une grille à partir d'une date, initialisée avec la grille affichée.
+- Une **grille datée** s'applique **à partir de son jour** (minuit, heure du site) jusqu'à la grille datée suivante ; avant la première, c'est la grille « depuis l'origine ». **+ Nouvelle période** demande d'abord la date de début, puis ouvre l'édition d'une copie de la période en vigueur à cette date ; **Dupliquer…** fait de même à partir de la période choisie. Chaque enregistrement ne change qu'une période : en cas d'annulation de l'aperçu de recalcul, rien n'est gardé.
 - **Une hausse connue à l'avance** (nouveau contrat d'électricité au 1er février…) se saisit avant sa date : elle s'applique d'elle-même aux sessions de ce jour-là, sans rien recalculer.
 - Une session à cheval sur deux grilles est découpée à minuit, chaque part au prix de sa grille.
 - Une grille sans prix par défaut signifie « pas de tarif à partir de cette date » : une session qui consomme ce jour-là n'a pas de coût.
