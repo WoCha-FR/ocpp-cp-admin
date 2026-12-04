@@ -40,7 +40,7 @@ const {
   ENV_OVERRIDES,
   CONFIG_FIELDS,
   deepGet,
-  deepSet,
+  applyConfigEdits,
 } = require('./config');
 const { trad, SUPPORTED_LANGUAGES, i18next } = require('./i18n');
 const tariff = require('./tariff');
@@ -3644,26 +3644,7 @@ router.put('/configeditor', requireRole('admin'), (req, res) => {
     return res.status(400).json({ error: 'ERR_INVALID_BODY' });
   }
   const rawFile = JSON.parse(fs.readFileSync(getConfigFilePath(), 'utf-8'));
-  const validKeys = new Set(CONFIG_FIELDS.map((f) => f.key));
-  for (const [key, value] of Object.entries(req.body)) {
-    if (!validKeys.has(key)) continue;
-    const field = CONFIG_FIELDS.find((f) => f.key === key);
-    let casted;
-    if (field.type === 'boolean') {
-      casted = value === true || value === 'true';
-    } else if (field.type === 'number') {
-      casted = Number(value);
-      if (Number.isNaN(casted)) continue;
-    } else if (field.type === 'csv-array') {
-      casted = String(value ?? '')
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean);
-    } else {
-      casted = value == null ? null : String(value);
-    }
-    deepSet(rawFile, key, casted);
-  }
+  applyConfigEdits(rawFile, req.body);
   const missingRequired = CONFIG_FIELDS.filter(
     (f) => f.required && deepGet(rawFile, f.key) == null
   );

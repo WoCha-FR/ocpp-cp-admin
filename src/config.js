@@ -643,6 +643,43 @@ function deepSet(obj, dotPath, value) {
   o[keys[keys.length - 1]] = value;
 }
 
+function deepDelete(obj, dotPath) {
+  const keys = dotPath.split('.');
+  const parent = keys.slice(0, -1).reduce((o, k) => (o != null ? o[k] : undefined), obj);
+  if (parent != null && typeof parent === 'object') delete parent[keys[keys.length - 1]];
+}
+
+// Applique au contenu brut du fichier de configuration les valeurs envoyées par l'éditeur. L'éditeur
+// envoie TOUS les champs, y compris ceux laissés vides parce qu'absents du fichier : un nombre vide
+// retire la clé (la valeur par défaut s'applique) au lieu d'écrire 0 (« jamais » pour la rétention,
+// « sans limite » pour wsRateLimitPerMinute…).
+function applyConfigEdits(rawFile, body) {
+  for (const [key, value] of Object.entries(body)) {
+    const field = CONFIG_FIELDS.find((f) => f.key === key);
+    if (!field) continue;
+    let casted;
+    if (field.type === 'boolean') {
+      casted = value === true || value === 'true';
+    } else if (field.type === 'number') {
+      if (value === undefined || value === null || String(value).trim() === '') {
+        deepDelete(rawFile, key);
+        continue;
+      }
+      casted = Number(value);
+      if (Number.isNaN(casted)) continue;
+    } else if (field.type === 'csv-array') {
+      casted = String(value ?? '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+    } else {
+      casted = value == null ? null : String(value);
+    }
+    deepSet(rawFile, key, casted);
+  }
+  return rawFile;
+}
+
 module.exports = {
   loadConfig,
   getConfig,
@@ -652,5 +689,6 @@ module.exports = {
   CONFIG_FIELDS,
   deepGet,
   deepSet,
+  applyConfigEdits,
   castEnvValue,
 };
