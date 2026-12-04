@@ -1049,6 +1049,12 @@ function navigate(page, silent = false) {
   if (page === 'mycharge' && !canManage()) {
     return navigate('dashboard');
   }
+  // Une vraie navigation rouvre l'onglet par défaut (comme la page Badges) ; un rafraîchissement
+  // silencieux (changement de langue…) garde l'onglet en cours
+  if (!silent) {
+    if (page === 'configeditor') currentConfigTab = 'app';
+    if (page === 'admin') currentAdminTab = 'info';
+  }
   currentPage = page;
   document.querySelectorAll('.sidebar-nav a').forEach(a => {
     a.classList.toggle('active', a.dataset.page === page);
