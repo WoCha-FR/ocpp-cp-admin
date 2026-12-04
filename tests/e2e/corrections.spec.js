@@ -166,10 +166,14 @@ test.describe.serial('Tarifs datés, corrections et régularisations (lot 4)', (
     });
     expect(empty.status).toBe(400);
 
+    // écran large : le texte d'aide ne doit pas étirer la modale à 90 % de la largeur (VIE-02)
+    await page.setViewportSize({ width: 1600, height: 900 });
     await page.evaluate((id) => showTransactionDetail(id, 'transactions'), ids.tx);
     await page.locator('#topbarActions [data-onclick*="showBadgeCorrectionModal"]').click();
     const select = page.locator('#corrTagId');
     await expect(select).toBeVisible({ timeout: 5000 });
+    const modalBox = await page.locator('#modalContent').boundingBox();
+    expect(modalBox.width).toBeLessThanOrEqual(620);
     await select.selectOption(await select.locator('option', { hasText: badges.anne }).getAttribute('value'));
     await page.locator('#corrReason').fill('badge prêté par Paul');
     await page.locator('#modalContent [data-onclick*="submitBadgeCorrection"]').click();

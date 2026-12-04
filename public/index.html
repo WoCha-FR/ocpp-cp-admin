@@ -5193,7 +5193,7 @@ async function showBadgeCorrectionModal(txRowId) {
   const tx = txDetailContext.tx;
   const candidates = await api('GET', `/transactions/${txRowId}/badge-candidates`);
   const cat = (c) => t(`idtags.rfCategory${c === 'pro' ? 'Pro' : 'Perso'}`);
-  openModal(`
+  openModal(`<div class="modal-medium">
     <h3>✏️ ${t('corrections.correctBadgeTitle', { id: escapeHtml(String(tx ? tx.transaction_id : txRowId)) })}</h3>
     <p class="text-muted" style="font-size:13px;">${t('corrections.correctBadgeHint')}</p>
     ${candidates.length === 0 ? `<p class="text-muted">${t('corrections.noCandidate')}</p>` : `
@@ -5211,7 +5211,7 @@ async function showBadgeCorrectionModal(txRowId) {
       <button class="btn btn-secondary" data-onclick="closeModal()">${t('common.cancel')}</button>
       ${candidates.length ? `<button class="btn btn-primary" data-onclick="withBtn(this, () => submitBadgeCorrection(${Number(txRowId) || 0}))">${t('corrections.submit')}</button>` : ''}
     </div>
-  `);
+  </div>`);
 }
 
 async function submitBadgeCorrection(txRowId) {
