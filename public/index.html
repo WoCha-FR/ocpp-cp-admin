@@ -1630,6 +1630,7 @@ async function createChargepoint() {
     closeModal();
     toast(t('chargepoint.cpCreated'), 'success');
     renderChargepoints(true);
+    checkSitePrompt();
   } catch (err) { toast(err.message, 'error'); }
 }
 
@@ -1648,6 +1649,7 @@ async function updateChargepoint(id) {
     toast(t('chargepoint.cpUpdated'), 'success');
     if (updated && updated.identity_changed) toast(t('chargepoint.cpIdentityChanged', { identity: updated.identity }), 'info');
     renderChargepoints(true);
+    checkSitePrompt(); // le champ Site peut affecter une borne sans site (bandeau admin)
   } catch (err) { toast(err.message, 'error'); }
 }
 
@@ -1657,6 +1659,7 @@ async function deleteChargepoint(id, name) {
     await api('DELETE', `/chargepoints/${id}`);
     toast(t('chargepoint.cpDeleted'), 'success');
     renderChargepoints(true);
+    checkSitePrompt();
   } catch (err) {
     // Borne avec un historique : la supprimer effacerait ses sessions, on propose l'archivage
     if (err.code === 'ERR_CHARGEPOINT_HAS_SESSIONS') return archiveChargepoint(id, name, true);
@@ -1671,6 +1674,7 @@ async function archiveChargepoint(id, name, afterDeleteRefused = false) {
     await api('POST', `/chargepoints/${id}/archive`);
     toast(t('chargepoint.cpArchivedDone', { identity: name }), 'success');
     renderChargepoints(true);
+    checkSitePrompt();
   } catch (err) { toast(err.message, 'error'); }
 }
 
