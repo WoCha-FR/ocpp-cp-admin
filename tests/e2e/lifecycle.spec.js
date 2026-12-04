@@ -315,6 +315,8 @@ test.describe.serial('Cycle de vie des sites, bornes et comptes (lot 3)', () => 
     expect(csv.status).toBe(200);
     expect(String(csv.body)).toContain('L3 Salarie');
 
+    // écran large : les textes d'aide ne doivent pas étirer la modale (VIE-18)
+    await page.setViewportSize({ width: 1600, height: 900 });
     await page.locator('#navUsers').click();
     const row = page.locator('#pageContent table tbody tr', { hasText: emails.employee });
     await expect(row).toBeVisible({ timeout: 10000 });
@@ -322,12 +324,14 @@ test.describe.serial('Cycle de vie des sites, bornes et comptes (lot 3)', () => 
     await expect(
       page.locator(`#modalContent a[href="/api/transactions/csv?user_id=${ids.employee}"]`)
     ).toBeVisible();
+    expect((await page.locator('#modalContent').boundingBox()).width).toBeLessThanOrEqual(620);
     await page.locator('#modalContent [data-onclick*="execDeleteUser"]').click();
     await expect(page.locator('.toast-success')).toBeVisible({ timeout: 10000 });
 
     const txs = await apiCall(page, 'GET', `/transactions?site_id=${ids.site}&limit=all`);
     expect(txs.body.total).toBe(1);
-    expect(txs.body.data[0].tag_username).toMatch(new RegExp(`#${ids.employee}$`));
+    // libellé court (VIE-18), dans la langue de l'admin
+    expect(txs.body.data[0].tag_username).toMatch(new RegExp(`^(Supprimé|Deleted) #${ids.employee}$`));
     expect(txs.body.data[0].tag_username).not.toContain('L3 Salarie');
     const tag = await apiCall(page, 'GET', `/id-tags/${ids.tag}`);
     expect(tag.body).toMatchObject({ active: 0, user_id: null, description: null });

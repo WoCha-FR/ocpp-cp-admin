@@ -2608,7 +2608,7 @@ describe('database — historique figé des sessions', () => {
   });
 
   it('supprimer le compte anonymise ses sessions sans les retirer du remboursement', () => {
-    const label = `Utilisateur supprimé #${paul}`;
+    const label = `Supprimé #${paul}`;
     db.deleteUser(paul, label);
     expect(report()).toEqual([
       expect.objectContaining({ site_id: siteA, user_id: paul, user_name: label, sessions: 1 }),
@@ -2863,13 +2863,13 @@ describe('database — sites, bornes et comptes (lot 3)', () => {
       db.stopTransaction(cpUsed, tx.transaction_id, 3000, STOP, 'Local');
       expect(db.getTransactions({ user_id: worker })[0].tag_username).toBe('Ouvrier');
 
-      db.deleteUser(worker, `Utilisateur supprimé #${worker}`);
+      db.deleteUser(worker, `Supprimé #${worker}`);
 
       expect(db.getUserById(worker)).toBeUndefined();
       expect(db.getUserSites(worker)).toEqual([]);
       const sessions = db.getTransactions({ user_id: worker });
       expect(sessions).toHaveLength(1);
-      expect(sessions[0]).toMatchObject({ tag_username: `Utilisateur supprimé #${worker}`, tag_category: 'pro' });
+      expect(sessions[0]).toMatchObject({ tag_username: `Supprimé #${worker}`, tag_category: 'pro' });
       const tag = db.getIdTagById(tagId);
       expect(tag).toMatchObject({ active: 0, user_id: null, description: null, id_tag: 'LOT3WORKER' });
       expect(db.authorizeIdTag('LOT3WORKER', site).status).not.toBe('Accepted');
@@ -3051,10 +3051,10 @@ describe('database — tarifs datés, corrections et régularisations (lot 4)', 
       const tag = db.createIdTag('L4TMP', tmp, site, null, null, 1, 'ISO14443', null, 'pro');
       const t2 = session('L4PAULPRO', '2026-05-11T08:00:00Z', '2026-05-11T09:00:00Z', 1);
       db.correctTransactionBadge(t2.id, db.getIdTagById(tag.id), { authorId: tmp, authorName: 'Temporaire', reason: 'test' });
-      db.deleteUser(tmp, `Utilisateur supprimé #${tmp}`);
+      db.deleteUser(tmp, `Supprimé #${tmp}`);
       const [c] = db.getTransactionCorrections(t2.id);
-      expect(c.new_user_name).toBe(`Utilisateur supprimé #${tmp}`);
-      expect(c.author_name).toBe(`Utilisateur supprimé #${tmp}`);
+      expect(c.new_user_name).toBe(`Supprimé #${tmp}`);
+      expect(c.author_name).toBe(`Supprimé #${tmp}`);
     });
   });
 });

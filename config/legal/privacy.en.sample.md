@@ -99,7 +99,7 @@ Processing is based on the legitimate interest of the operator in securing acces
 ## Retention Period
 
 - **Account**: kept as long as it is used. It can be disabled (login and badges suspended, nothing is erased) or deleted, at your request or at the administrator's discretion.
-- **Account deletion**: immediate, it anonymizes your data. Your account, site memberships, notification preferences and subscriptions are deleted; your badges are disabled and detached from you; your charging sessions are kept without your name ("Deleted user"), as they are part of the sites' totals and reimbursements.
+- **Account deletion**: immediate, it anonymizes your data. Your account, site memberships, notification preferences and subscriptions are deleted; your badges are disabled and detached from you; your charging sessions are kept without your name ("Deleted #n"), as they are part of the sites' totals and reimbursements.
 - **Charging sessions**: kept 5 years, then automatically anonymized (the badge and your name are erased; energy, cost and site stay in the statistics).
 - **Technical data**: log of the exchanges with the chargepoints 90 days; badge events (authorizations, refusals), chargepoint alerts, finished reservations and notification history 1 year; session meter curves 2 years.
 

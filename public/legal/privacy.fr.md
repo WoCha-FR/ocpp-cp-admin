@@ -99,7 +99,7 @@ Le traitement est fondé sur l'intérêt légitime de l'opérateur à sécuriser
 ## Durée de conservation
 
 - **Compte** : conservé tant qu'il est utilisé. Il peut être désactivé (connexion et badges suspendus, rien n'est effacé) ou supprimé, à votre demande ou sur décision de l'administrateur.
-- **Suppression du compte** : elle est immédiate et anonymise vos données. Votre compte, vos rattachements aux sites, vos préférences et abonnements de notification sont supprimés ; vos badges sont désactivés et détachés de vous ; vos sessions de recharge sont conservées sans votre nom (« Utilisateur supprimé »), car elles entrent dans les totaux et les remboursements des sites.
+- **Suppression du compte** : elle est immédiate et anonymise vos données. Votre compte, vos rattachements aux sites, vos préférences et abonnements de notification sont supprimés ; vos badges sont désactivés et détachés de vous ; vos sessions de recharge sont conservées sans votre nom (« Supprimé #n »), car elles entrent dans les totaux et les remboursements des sites.
 - **Sessions de recharge** : conservées 5 ans, puis anonymisées automatiquement (le badge et votre nom sont effacés ; l'énergie, le coût et le site restent dans les statistiques).
 - **Données techniques** : journal des échanges avec les bornes 90 jours ; événements de badge (autorisations, refus), alertes des bornes, réservations terminées et historique des notifications 1 an ; courbes de mesure des sessions 2 ans.
 

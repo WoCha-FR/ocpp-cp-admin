@@ -1061,7 +1061,7 @@ Other rules:
 
 **An employee leaves the company**
 - **Disable** the account (Users page): login and badges refused immediately, nothing is erased, can be enabled again.
-- **Delete** the account: the dialog first offers the **CSV export of their sessions** (to archive if you must keep them with the name). Deletion is permanent and **anonymizes**: their sessions stay in totals and reimbursements under the name "Deleted user #n", their badges are disabled, detached and emptied of their description, their name disappears from the correction log.
+- **Delete** the account: the dialog first offers the **CSV export of their sessions** (to archive if you must keep them with the name). Deletion is permanent and **anonymizes**: their sessions stay in totals and reimbursements under the name "Deleted #n", their badges are disabled, detached and emptied of their description, their name disappears from the correction log.
 - If they are the last manager of a site, appoint another manager first.
 
 **Lost or stolen badge**: deactivate it (Badges page). Create a new badge with the new code: the old code can be neither changed nor reassigned.

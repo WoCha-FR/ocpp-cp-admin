@@ -832,7 +832,7 @@ router.put(
 );
 
 // Suppression = anonymisation immédiate : les sessions restent, renommées
-// « Utilisateur supprimé #id » ; les badges sont désactivés et détachés (database.deleteUser)
+// « Supprimé #id » ; les badges sont désactivés et détachés (database.deleteUser)
 router.delete('/users/:id', requireRole('admin'), ...validateSchema(schema.IdParam), (req, res) => {
   const targetId = Number(req.params.id);
   if (targetId === req.user.id) {

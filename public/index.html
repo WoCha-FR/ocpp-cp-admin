@@ -4403,7 +4403,7 @@ async function updateUser(id) {
 // Suppression = anonymisation immédiate : l'export des sessions est proposé avant
 function deleteUser(id, name) {
   if (id === currentUser.id) return toast(t('users.uCannotDeleteSelf'), 'error');
-  openModal(`
+  openModal(`<div class="modal-medium">
     <h3>🗑️ ${t('users.uDeleteTitle', { name: escapeHtml(name) })}</h3>
     <p style="font-size:13px;">${t('users.uDeleteAnonymizeHint')}</p>
     <p style="font-size:13px;">${t('users.uDeleteExportHint')}</p>
@@ -4412,7 +4412,7 @@ function deleteUser(id, name) {
       <a class="btn btn-outline" href="/api/transactions/csv?user_id=${Number(id) || 0}" download>⬇️ ${t('users.uDeleteExportBtn')}</a>
       <button class="btn btn-danger" data-onclick="withBtn(this, () => execDeleteUser(${Number(id) || 0}))">${t('users.uDeleteConfirmBtn')}</button>
     </div>
-  `);
+  </div>`);
 }
 
 async function execDeleteUser(id) {

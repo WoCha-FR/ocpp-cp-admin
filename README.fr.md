@@ -1055,7 +1055,7 @@ Autres règles :
 
 **Un salarié quitte l'entreprise**
 - **Désactiver** le compte (page Utilisateurs) : connexion et badges refusés immédiatement, rien n'est effacé, réactivation possible.
-- **Supprimer** le compte : la fenêtre propose d'abord l'**export CSV de ses sessions** (à archiver si vous devez les garder nominativement). La suppression est définitive et **anonymise** : ses sessions restent dans les totaux et les remboursements sous le nom « Utilisateur supprimé #n », ses badges sont désactivés, détachés et vidés de leur description, son nom disparaît du journal des corrections.
+- **Supprimer** le compte : la fenêtre propose d'abord l'**export CSV de ses sessions** (à archiver si vous devez les garder nominativement). La suppression est définitive et **anonymise** : ses sessions restent dans les totaux et les remboursements sous le nom « Supprimé #n », ses badges sont désactivés, détachés et vidés de leur description, son nom disparaît du journal des corrections.
 - S'il est le dernier manager d'un site, nommez d'abord un autre manager.
 
 **Badge perdu ou volé** : désactivez-le (page Badges). Créez un nouveau badge avec le nouveau code : l'ancien code ne peut être ni modifié ni réattribué.

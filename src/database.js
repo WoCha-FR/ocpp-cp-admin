@@ -802,7 +802,7 @@ function updateUser(id, data) {
 }
 
 // Suppression d'un compte = anonymisation immédiate. Les sessions restent (remboursements déjà
-// versés, totaux des sites) mais ne portent plus que `deletedLabel` (« Utilisateur supprimé #id ») ;
+// versés, totaux des sites) mais ne portent plus que `deletedLabel` (« Supprimé #id ») ;
 // les badges sont désactivés, détachés et vidés de leur description, sans être supprimés (leur
 // code reste dans l'historique et ne doit pas être réattribué par erreur).
 function deleteUser(id, deletedLabel = null) {
