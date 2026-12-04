@@ -69,7 +69,7 @@ function mountAdminRoutes(app) {
       memory: process.memoryUsage(),
       dbSizeBytes: stats.dbSizeBytes,
       counts: stats.counts,
-      connected: { db: stats.connectedDb, live: 0 },
+      connected: { db: stats.connectedDb, live: 0, total: stats.totalChargepoints },
     });
   });
 

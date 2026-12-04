@@ -6799,7 +6799,8 @@ async function refreshAdminInfo() {
       </div>
       <div class="stat-card">
         <div class="stat-label">${t('admin.statConnected')}</div>
-        <div class="stat-value">${info.connected.live} <span class="stat-sub-inline">/ ${t('admin.statConnectedDbSuffix', { count: info.connected.db })}</span></div>
+        <div class="stat-value">${info.connected.live} <span class="stat-sub-inline">/ ${info.connected.total}</span></div>
+        ${info.connected.db !== info.connected.live ? `<div class="stat-sub" id="adminConnectedMismatch">${t('admin.statConnectedDbMismatch', { count: info.connected.db })}</div>` : ''}
       </div>
     </div>
     <h4>${t('admin.countsTitle')}</h4>

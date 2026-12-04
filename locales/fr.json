@@ -905,7 +905,7 @@
     "statMemory": "Mémoire (heap)",
     "statDbSize": "Taille de la base de données",
     "statConnected": "Bornes connectées (temps réel)",
-    "statConnectedDbSuffix": "{{count}} en base",
+    "statConnectedDbMismatch": "⚠️ Base : {{count}} marquées connectées",
     "countsTitle": "Nombre d'enregistrements par table",
     "countOcppMessages": "Messages OCPP",
     "countTransactionsValues": "Valeurs de transactions",

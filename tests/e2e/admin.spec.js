@@ -61,6 +61,15 @@ test.describe('Page Administration système', () => {
       expect(value.trim().length).toBeGreaterThan(0);
     }
 
+    // Bornes connectées : « connectées / total des bornes » ; l'écart avec la base n'apparaît que
+    // s'il existe (ADM-01)
+    const info = await (await page.request.get('/api/admin/info')).json();
+    expect(info.connected.total).toBeGreaterThanOrEqual(info.connected.live);
+    await expect(statValues.last()).toHaveText(`${info.connected.live} / ${info.connected.total}`);
+    await expect(page.locator('#adminConnectedMismatch')).toHaveCount(
+      info.connected.db === info.connected.live ? 0 : 1
+    );
+
     const downloadPromise = page.waitForEvent('download');
     await page.locator('[data-onclick="downloadDbBackup()"]').click();
     const download = await downloadPromise;

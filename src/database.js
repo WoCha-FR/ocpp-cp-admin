@@ -3873,10 +3873,15 @@ function getSystemStats() {
   const connectedDb = db
     .prepare('SELECT COUNT(*) AS n FROM chargepoints WHERE connected = 1')
     .get().n;
+  // même périmètre que le total du tableau de bord : bornes non archivées
+  const totalChargepoints = db
+    .prepare('SELECT COUNT(*) AS n FROM chargepoints WHERE archived_at IS NULL')
+    .get().n;
   return {
     counts,
     dbSizeBytes: getDbFileSize(),
     connectedDb,
+    totalChargepoints,
   };
 }
 

@@ -58,6 +58,16 @@ describe('database — getSystemStats()', () => {
     expect(stats.counts.chargepoints).toBeGreaterThanOrEqual(2);
     expect(stats.connectedDb).toBeGreaterThanOrEqual(1);
   });
+
+  it('compte les bornes non archivées (total de la carte « Bornes connectées », ADM-01)', () => {
+    const before = db.getSystemStats().totalChargepoints;
+    db.createChargepoint('CP-STATS-3', 'CP3', 'pass');
+    const archived = db.createChargepoint('CP-STATS-4', 'CP4', 'pass');
+    db.getDb()
+      .prepare('UPDATE chargepoints SET archived_at = ? WHERE id = ?')
+      .run(new Date().toISOString(), archived.id);
+    expect(db.getSystemStats().totalChargepoints).toBe(before + 1);
+  });
 });
 
 describe('database — nettoyage des données', () => {

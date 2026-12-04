@@ -3701,6 +3701,7 @@ router.get('/admin/info', requireRole('admin'), (req, res) => {
     connected: {
       db: stats.connectedDb,
       live: getConnectedClients().size,
+      total: stats.totalChargepoints,
     },
   });
 });
