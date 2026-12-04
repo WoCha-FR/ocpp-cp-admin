@@ -162,6 +162,13 @@ test.describe.serial('Historique figé et périmètre des gestionnaires', () => 
       expect(mine.body.data.map((t) => t.chargepoint_identity).sort()).toEqual(
         [cpManaged, cpOther].sort()
       );
+
+      // Page Sites : le site géré seulement (DRO-01)
+      await page.goto('/');
+      await page.locator('#navSites').click();
+      const table = page.locator('#pageContent table tbody');
+      await expect(table).toContainText(managed, { timeout: 10000 });
+      await expect(table).not.toContainText(other);
     });
   });
 

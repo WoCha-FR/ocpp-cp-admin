@@ -7367,7 +7367,9 @@ async function renderSites() {
     ? `<button class="btn btn-primary" data-onclick="showCreateSiteModal()">+ ${t('sites.siteBtnAdd')}</button>`
     : '';
   try {
-    const sites = await api('GET', '/sites');
+    // /sites renvoie aussi les sites où l'on n'est que simple utilisateur (pages utilisateur) :
+    // la page de gestion n'affiche que les sites gérés (tous pour l'admin)
+    const sites = managedSitesOnly(await api('GET', '/sites'));
     const chargepoints = await api('GET', '/chargepoints');
     document.getElementById('pageContent').innerHTML = `
     <div class="card">
