@@ -397,7 +397,10 @@ function register16Handlers(client, loggedHandle) {
           if (isSuperseded()) break;
           const current = db.getChargepointConfigByKey(cp.id, cfg.key);
           if (current?.is_override) continue;
-          if (current?.value === cfg.value) continue;
+          // La borne a déjà la bonne valeur : rien à envoyer. Comparaison au relevé de l'étape 3,
+          // pas à la base : celle-ci peut être périmée (matériel remplacé, remise à zéro usine)
+          // si le relevé a échoué → clé absente du relevé = renvoi
+          if (reported.has(cfg.key) && reported.get(cfg.key) === cfg.value) continue;
           try {
             logger.debug(`[InitSeq] ${identity} step 4/5 — ChangeConfiguration ${cfg.key}`);
             const result = await callClient16(identity, 'ChangeConfiguration', {

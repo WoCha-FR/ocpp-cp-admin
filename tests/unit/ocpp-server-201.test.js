@@ -2238,16 +2238,30 @@ describe('ocpp-server-201 — BootNotification init sequence', () => {
       );
     });
 
-    it('étape 4 : la borne a déjà la valeur globale → pas de SetVariables', async () => {
+    const txReport = (variable, value) => ({
+      component: { name: 'TxCtrlr' },
+      variable: { name: variable },
+      variableAttribute: [{ type: 'Actual', value, mutability: 'ReadWrite' }],
+    });
+    const globals = [
+      { component: 'TxCtrlr', variable: 'EVConnectionTimeOut', attribute: 'Actual', value: '30' },
+      { component: 'TxCtrlr', variable: 'StopTxOnInvalidId', attribute: 'Actual', value: 'true' },
+    ];
+
+    it('étape 4 : la borne a déjà la valeur globale (relevé) → pas de SetVariables', async () => {
       mockDb.getChargepointOverrideVariables.mockReturnValue([]);
-      mockDb.getEnabledInitialChargepointVariables.mockReturnValue([
-        { component: 'TxCtrlr', variable: 'EVConnectionTimeOut', attribute: 'Actual', value: '30' },
-        { component: 'TxCtrlr', variable: 'StopTxOnInvalidId', attribute: 'Actual', value: 'true' },
-      ]);
-      mockDb.getChargepointVariableByKey.mockImplementation((_cp, _c, variable) =>
-        variable === 'EVConnectionTimeOut' ? { value: '30', is_override: 0 } : { value: 'false', is_override: 0 }
-      );
-      expect(await runInit([])).toEqual(['StopTxOnInvalidId=true']);
+      mockDb.getEnabledInitialChargepointVariables.mockReturnValue(globals);
+      expect(
+        await runInit([txReport('EVConnectionTimeOut', '30'), txReport('StopTxOnInvalidId', 'false')])
+      ).toEqual(['StopTxOnInvalidId=true']);
+    });
+
+    it('étape 4 : relevé échoué, base périmée à la bonne valeur → variable envoyée quand même', async () => {
+      mockDb.getChargepointOverrideVariables.mockReturnValue([]);
+      mockDb.getEnabledInitialChargepointVariables.mockReturnValue(globals);
+      // La base a la valeur cible (ancien matériel), la borne n'a rien relevé
+      mockDb.getChargepointVariableByKey.mockReturnValue({ value: '30', is_override: 0 });
+      expect(await runInit([])).toEqual(['EVConnectionTimeOut=30', 'StopTxOnInvalidId=true']);
     });
   });
 

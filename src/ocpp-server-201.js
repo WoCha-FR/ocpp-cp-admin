@@ -696,8 +696,19 @@ function register201Handlers(client, loggedHandle) {
             v.instance || ''
           );
           if (current?.is_override) continue;
-          // La borne a déjà la bonne valeur : rien à envoyer (même règle que pour OCPP 1.6)
-          if (current?.value === v.value) continue;
+          // La borne a déjà la bonne valeur : rien à envoyer (même règle que pour OCPP 1.6).
+          // Comparaison au relevé de l'étape 3, pas à la base : celle-ci peut être périmée
+          // (matériel remplacé, remise à zéro usine) si le relevé a échoué → variable absente
+          // du relevé = renvoi
+          const reportedKey = reportedVariableKey(
+            v.component,
+            v.variable,
+            v.attribute,
+            v.instance,
+            0,
+            0
+          );
+          if (reported.has(reportedKey) && reported.get(reportedKey) === v.value) continue;
           try {
             logger.debug(
               `[InitSeq201] ${identity} step 4/5 — SetVariables ${v.component}.${v.variable}`

@@ -212,6 +212,20 @@ describe('ocpp-common — borne inconnue refusée', () => {
     expect(ocppCommon.refusedChargepoints.has('CPCAP1004')).toBe(true);
     ocppCommon.refusedChargepoints.clear();
   });
+
+  it('garde au plus 1000 bornes en attente, les plus anciennes oubliées', () => {
+    ocppCommon.pendingChargepoints.clear();
+    for (let i = 0; i < 1005; i++) attempt(`CPPEND${i}`);
+    expect(ocppCommon.pendingChargepoints.size).toBe(1000);
+    expect(ocppCommon.pendingChargepoints.has('CPPEND0')).toBe(false);
+    expect(ocppCommon.pendingChargepoints.has('CPPEND1004')).toBe(true);
+    // Une borne qui retente passe en fin de liste : elle n'est pas la prochaine oubliée
+    attempt('CPPEND5');
+    attempt('CPPEND_NEW');
+    expect(ocppCommon.pendingChargepoints.has('CPPEND5')).toBe(true);
+    expect(ocppCommon.pendingChargepoints.has('CPPEND6')).toBe(false);
+    ocppCommon.pendingChargepoints.clear();
+  });
 });
 
 // ── Fermeture des écrans d'un compte désactivé ou supprimé ──

@@ -10,6 +10,8 @@
 // client direct pourrait sinon annoncer l'adresse de son choix). Une connexion sans en-tête
 // valide est coupée.
 
+const net = require('net');
+
 const V2_SIGNATURE = Buffer.from([
   0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a,
 ]);
@@ -82,6 +84,11 @@ function parseV1(buffer) {
   if (parts[1] === 'UNKNOWN') return { length, local: true };
   if ((parts[1] !== 'TCP4' && parts[1] !== 'TCP6') || parts.length !== 6) {
     return { error: 'invalid PROXY protocol v1 header' };
+  }
+  // Adresse reprise dans les journaux, la limite de connexions et la fiche de la borne : une
+  // adresse IP de la famille annoncée, rien d'autre
+  if (net.isIP(parts[2]) !== (parts[1] === 'TCP4' ? 4 : 6)) {
+    return { error: 'invalid PROXY protocol v1 address' };
   }
   const port = Number(parts[4]);
   if (!Number.isInteger(port) || port < 0 || port > 65535) {

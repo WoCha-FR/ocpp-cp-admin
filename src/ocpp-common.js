@@ -20,6 +20,8 @@ const pendingChargepoints = new Map();
 // oubliées).
 const refusedChargepoints = new Map();
 const REFUSED_CHARGEPOINTS_MAX = 1000;
+// Bornes inconnues en attente d'approbation : même limite de taille
+const PENDING_CHARGEPOINTS_MAX = 1000;
 
 function refuseUnknownChargepoint(identity) {
   pendingChargepoints.delete(identity);
@@ -451,6 +453,12 @@ function createOCPPServerBase(options = {}) {
       } else if (config.ocpp.pendingUnknownChargepoints) {
         logger.info(`Unknown ${handshake.identity} pending approval`);
         const alreadyPending = pendingChargepoints.has(handshake.identity);
+        // Taille bornée : au-delà, les identités en attente les plus anciennes sont oubliées
+        // (des identités inventées en masse ne remplissent pas la mémoire)
+        pendingChargepoints.delete(handshake.identity);
+        while (pendingChargepoints.size >= PENDING_CHARGEPOINTS_MAX) {
+          pendingChargepoints.delete(pendingChargepoints.keys().next().value);
+        }
         pendingChargepoints.set(handshake.identity, {
           identity: handshake.identity,
           remoteAddress: clientIp,

@@ -91,6 +91,13 @@ describe('parseProxyHeader — v1', () => {
     expect(parseProxyHeader(Buffer.from('PROXY TCP4 1.2.3.4 5.6.7.8 99999 2\r\n')).error).toMatch(/port/);
     expect(parseProxyHeader(Buffer.from('PROXY ' + 'x'.repeat(120))).error).toMatch(/too long/);
   });
+
+  it('adresse source invalide ou d’une autre famille : refusé', () => {
+    expect(parseProxyHeader(Buffer.from('PROXY TCP4 <b>x</b> 5.6.7.8 1 2\r\n')).error).toMatch(/address/);
+    expect(parseProxyHeader(Buffer.from('PROXY TCP4 2001:db8::1 5.6.7.8 1 2\r\n')).error).toMatch(/address/);
+    expect(parseProxyHeader(Buffer.from('PROXY TCP6 1.2.3.4 ::1 1 2\r\n')).error).toMatch(/address/);
+    expect(parseProxyHeader(Buffer.from('PROXY TCP4 999.1.1.1 5.6.7.8 1 2\r\n')).error).toMatch(/address/);
+  });
 });
 
 it('sans en-tête (ClientHello TLS direct) : refusé', () => {

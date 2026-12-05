@@ -303,6 +303,47 @@ describe('ocpp-server-16 — BootNotification', () => {
     });
   });
 
+  describe('étape 4 comparée au relevé GetConfiguration', () => {
+    const global = { key: 'MeterValueSampleInterval', value: '60' };
+
+    async function runInit(reportedValue) {
+      mockDb.getEnabledInitialChargepointConfig.mockReturnValue([global]);
+      mockDb.getChargepointOverrideConfigs.mockReturnValue([]);
+      // La base a déjà la valeur cible (ancien matériel ou dernière valeur connue)
+      mockDb.getChargepointConfigByKey.mockReturnValue({ key: global.key, value: '60', is_override: 0 });
+      client.call.mockImplementation(async (method) => {
+        if (method === 'GetConfiguration') {
+          return reportedValue === undefined
+            ? {}
+            : { configurationKey: [{ key: global.key, value: reportedValue, readonly: false }] };
+        }
+        return { status: 'Accepted' };
+      });
+      mockConnectedClients.set('CP001', client);
+      client._handlers['BootNotification']({ chargePointVendor: 'X' });
+      for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+      return client.call.mock.calls.filter(([m]) => m === 'ChangeConfiguration').map(([, p]) => p);
+    }
+
+    afterEach(() => {
+      mockDb.getEnabledInitialChargepointConfig.mockReturnValue([]);
+      mockDb.getChargepointConfigByKey.mockReset();
+      client.call.mockReset();
+    });
+
+    it('la borne a déjà la valeur (relevé) → rien envoyé', async () => {
+      expect(await runInit('60')).toEqual([]);
+    });
+
+    it('la borne a une autre valeur, la base est périmée → valeur envoyée', async () => {
+      expect(await runInit('300')).toEqual([{ key: global.key, value: '60' }]);
+    });
+
+    it('relevé échoué (clé absente) → valeur envoyée malgré la base', async () => {
+      expect(await runInit(undefined)).toEqual([{ key: global.key, value: '60' }]);
+    });
+  });
+
   it('calls GetConfiguration without params first (happy path, no pagination)', async () => {
     client.call
       .mockResolvedValueOnce({})  // ClearCache
