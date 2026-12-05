@@ -131,7 +131,7 @@ function reportedVariableKey(component, variable, attribute, instance, evseId, c
 // Connector.Problem / EVSE.Problem (techCode), avant ou après le statut Faulted selon la borne.
 // Les deux sont fusionnés en une seule entrée « Erreur connecteur » (status_error), comme en 1.6.
 const FAULT_MERGE_WINDOW_MS = 60 * 1000;
-const FAULT_NOTIF_DELAY_MS = 5 * 1000; // Faulted sans code : on attend un peu le NotifyEvent
+const FAULT_NOTIF_DELAY_MS = 5 * 1000; // attente du message complémentaire (code ou Faulted)
 const recentFaults = new Map(); // `${identity}:${evseId}` → { eventId, connectorId, status, errorCode, info, at, notified, timer }
 
 function getRecentFault(identity, evseId) {
@@ -153,7 +153,9 @@ function clearRecentFault(identity, evseId) {
   recentFaults.delete(key);
 }
 
-// Notification connector_error (une seule par défaut, anti-rebond partagé avec la 1.6)
+// Notification d'un défaut (une seule par défaut, anti-rebond partagé avec la 1.6) :
+// connector_error si l'EVSE est passé Faulted (panne bloquante), connector_warning sinon
+// (Problem signalé sans Faulted : la borne peut continuer à fonctionner)
 function notifyConnectorFault(identity, fault) {
   if (fault.timer) {
     clearTimeout(fault.timer);
@@ -161,17 +163,19 @@ function notifyConnectorFault(identity, fault) {
   }
   if (fault.notified) return;
   fault.notified = true;
-  const errorCode = fault.errorCode || 'Faulted';
-  if (!checkConnectorErrorCooldown(identity, fault.connectorId, errorCode)) return;
+  const event = fault.status === 'Faulted' ? 'connector_error' : 'connector_warning';
+  fault.notifiedEvent = event;
+  const errorCode = fault.errorCode || (event === 'connector_error' ? 'Faulted' : 'Problem');
+  if (!checkConnectorErrorCooldown(identity, fault.connectorId, `${event}:${errorCode}`)) return;
   const cp = db.getChargepointByIdentity(identity);
   const connectors = cp ? db.getConnectorsByChargepoint(cp.id) : [];
   notifications
     .emit(
-      'connector_error',
+      event,
       {
         identity,
         connector_id: fault.connectorId,
-        status: fault.status || 'Faulted',
+        status: fault.status ?? null,
         error_code: errorCode,
         info: fault.info || null,
         cp_name: cp?.cpname ?? null,
@@ -192,6 +196,11 @@ function recordFaultedStatus(identity, cp, evseId, connectorId) {
     if (existing.status !== 'Faulted') {
       existing.status = 'Faulted';
       db.updateErrorEvent(existing.eventId, { status: 'Faulted' });
+      // Problem déjà notifié comme avertissement : le passage en Faulted en fait une panne
+      if (existing.notified && existing.notifiedEvent !== 'connector_error') {
+        existing.notified = false;
+        notifyConnectorFault(identity, existing);
+      }
     }
     return false;
   }
@@ -256,8 +265,11 @@ function recordProblemEvent(identity, cp, ev) {
     notified: false,
     timer: null,
   };
+  // Notification différée : un StatusNotification Faulted peut suivre le Problem (→ panne) ;
+  // sans lui, c'est un avertissement
+  fault.timer = setTimeout(() => notifyConnectorFault(identity, fault), FAULT_NOTIF_DELAY_MS);
+  fault.timer.unref?.();
   recentFaults.set(`${identity}:${evseId}`, fault);
-  notifyConnectorFault(identity, fault);
 }
 
 function isProblemEvent(ev) {

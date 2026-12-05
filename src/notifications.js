@@ -81,6 +81,10 @@ const EVENT_DEFINITIONS = {
     roles: ['admin', 'manager'],
     defaultChannels: ['email'],
   },
+  connector_warning: {
+    roles: ['admin', 'manager'],
+    defaultChannels: ['email'],
+  },
   repeated_auth_rejected: {
     roles: ['admin', 'manager'],
     defaultChannels: ['email'],

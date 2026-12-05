@@ -23,6 +23,16 @@ function format(event, data, lang = 'fr') {
   const cp_name = data.cp_name || data.identity;
   const cn_name = data.cn_name ? ` ${data.cn_name}` : '';
   const opts = { lng: lang };
+  // Lignes de détail communes à connector_error (panne) et connector_warning (avertissement)
+  const connectorFaultLines = () => [
+    line('notifications.connector_error.status', data.status, { ...opts, status: data.status }),
+    tradN('notifications.connector_error.error_code', { error_code: data.error_code }),
+    line('notifications.connector_error.vendor_error_code', data.vendor_error_code, {
+      ...opts,
+      vendor_error_code: data.vendor_error_code,
+    }),
+    line('notifications.connector_error.info', data.info, { ...opts, info: data.info }),
+  ];
 
   const templates = {
     // ── Admin ──
@@ -183,9 +193,21 @@ function format(event, data, lang = 'fr') {
           cn_name,
         }),
         line('notifications.common.site', data.site_name, { ...opts, site_name: data.site_name }),
-        tradN('notifications.connector_error.status', { status: data.status }),
-        tradN('notifications.connector_error.error_code', { error_code: data.error_code }),
-        line('notifications.connector_error.info', data.info, { ...opts, info: data.info }),
+        ...connectorFaultLines(),
+      ]
+        .filter(Boolean)
+        .join('\n'),
+    }),
+    connector_warning: () => ({
+      titre: tradN('notifications.connector_warning.title', { cp_name }),
+      corps: [
+        tradN('notifications.connector_warning.body', {
+          cp_name,
+          connector_id: data.connector_id,
+          cn_name,
+        }),
+        line('notifications.common.site', data.site_name, { ...opts, site_name: data.site_name }),
+        ...connectorFaultLines(),
       ]
         .filter(Boolean)
         .join('\n'),

@@ -2968,6 +2968,8 @@ describe('ocpp-server-201 — défaut connecteur (Faulted + Problem)', () => {
   });
   const connectorErrorNotifs = () =>
     mockNotifications.emit.mock.calls.filter(([type]) => type === 'connector_error');
+  const connectorWarningNotifs = () =>
+    mockNotifications.emit.mock.calls.filter(([type]) => type === 'connector_warning');
 
   beforeEach(() => {
     jest.useFakeTimers();
@@ -2992,10 +2994,46 @@ describe('ocpp-server-201 — défaut connecteur (Faulted + Problem)', () => {
       ocpp_version: '2.0.1', evse_id: 1, connector_id: 1, error_code: 'PowerMeterFailure',
     }));
     expect(mockDb.updateErrorEvent).toHaveBeenCalledWith(42, { status: 'Faulted' });
+    // Notification différée, puis envoyée comme panne (Faulted reçu entre-temps)
+    expect(connectorErrorNotifs()).toHaveLength(0);
+    jest.advanceTimersByTime(5000);
     expect(connectorErrorNotifs()).toHaveLength(1);
+    expect(connectorWarningNotifs()).toHaveLength(0);
     expect(connectorErrorNotifs()[0][1]).toEqual(expect.objectContaining({
       identity: 'CP001', connector_id: 1, error_code: 'PowerMeterFailure', cp_name: 'Borne',
+      status: 'Faulted',
     }));
+  });
+
+  it('Problem seul : avertissement (connector_warning) après le délai, statut null', () => {
+    client._handlers['NotifyEvent'](problem('true'));
+    jest.advanceTimersByTime(4999);
+    expect(connectorWarningNotifs()).toHaveLength(0);
+    jest.advanceTimersByTime(1);
+    expect(connectorWarningNotifs()).toHaveLength(1);
+    expect(connectorErrorNotifs()).toHaveLength(0);
+    expect(connectorWarningNotifs()[0][1]).toEqual(expect.objectContaining({
+      error_code: 'PowerMeterFailure', status: null,
+    }));
+  });
+
+  it('Problem notifié en avertissement puis Faulted : notification de panne en plus', () => {
+    client._handlers['NotifyEvent'](problem('true'));
+    jest.advanceTimersByTime(5000);
+    expect(connectorWarningNotifs()).toHaveLength(1);
+    faulted();
+    expect(mockDb.insertErrorEvent).toHaveBeenCalledTimes(1);
+    expect(connectorErrorNotifs()).toHaveLength(1);
+    faulted(); // un second Faulted ne renotifie pas
+    expect(connectorErrorNotifs()).toHaveLength(1);
+  });
+
+  it('Problem levé avant le délai : pas de notification', () => {
+    client._handlers['NotifyEvent'](problem('true'));
+    client._handlers['NotifyEvent'](problem('false', { cleared: true }));
+    jest.advanceTimersByTime(10000);
+    expect(connectorWarningNotifs()).toHaveLength(0);
+    expect(connectorErrorNotifs()).toHaveLength(0);
   });
 
   it('Faulted puis Problem : l\'entrée Faulted reçoit le code, notification immédiate', () => {
@@ -3043,8 +3081,11 @@ describe('ocpp-server-201 — défaut connecteur (Faulted + Problem)', () => {
   it('respecte l\'anti-rebond partagé avec la 1.6', () => {
     mockCheckConnectorErrorCooldown.mockReturnValueOnce(false);
     client._handlers['NotifyEvent'](problem('true'));
-    expect(mockCheckConnectorErrorCooldown).toHaveBeenCalledWith('CP001', 1, 'PowerMeterFailure');
-    expect(connectorErrorNotifs()).toHaveLength(0);
+    jest.advanceTimersByTime(5000);
+    expect(mockCheckConnectorErrorCooldown).toHaveBeenCalledWith(
+      'CP001', 1, 'connector_warning:PowerMeterFailure'
+    );
+    expect(connectorWarningNotifs()).toHaveLength(0);
   });
 });
 

@@ -1364,7 +1364,8 @@ L'application propose un système d'alertes piloté par les événements.
 | Borne en ligne / hors ligne | Changement d'état de connexion d'une borne |
 | **Borne morte (timeout heartbeat)** | Déconnexion forcée côté serveur d'une borne qui ne répond plus |
 | Connecteur disponible / indisponible | Changement de statut d'un connecteur |
-| Erreur connecteur | Erreur signalée par un connecteur |
+| Connecteur en panne | Un connecteur (ou la borne, connecteur 0) passe en `Faulted` : panne bloquante |
+| Avertissement connecteur | Un connecteur signale un code d'erreur sans passer en `Faulted` (ex. `HighTemperature` pendant une charge qui continue) ; en OCPP 2.0.1, `Problem` sans `Faulted` dans les 5 secondes. Si le `Faulted` arrive après l'avertissement, une notification de panne est envoyée en plus |
 | Rejets d'autorisation répétés | Seuil de rejets atteint pour un badge |
 | Transaction démarrée / terminée | Activité de charge sur un site |
 

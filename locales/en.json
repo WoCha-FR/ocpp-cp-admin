@@ -965,6 +965,12 @@
     "filterBlocking": "Faults (blocking)",
     "filterWarning": "Warnings",
     "colStatus": "Status",
+    "levelBlockingCp": "Charge point fault",
+    "levelBlocking": "Connector fault",
+    "levelWarning": "Warning",
+    "filterBlocking": "Faults (blocking)",
+    "filterWarning": "Warnings",
+    "colStatus": "Status",
     "noEvents": "No error events recorded.",
     "count": "{{count}} event",
     "count_plural": "{{count}} events",
@@ -1103,12 +1109,19 @@
     },
     "connector_error": {
       "eLabel": "Connector fault",
-      "eDesc" : "A connector becomes Faulted or reports an error",
+      "eDesc" : "A connector or the charge point goes Faulted (blocking fault)",
       "title": "Connector fault – {{cp_name}}",
       "body": "Connector #{{connector_id}}{{cn_name}} of charge point {{cp_name}} is in error.",
       "status": "Status: {{status}}",
       "error_code": "Error code: {{error_code}}",
+      "vendor_error_code": "Vendor code: {{vendor_error_code}}",
       "info": "Info: {{info}}"
+    },
+    "connector_warning": {
+      "eLabel": "Connector warning",
+      "eDesc": "A connector reports an error without going Faulted (the charge point may keep charging)",
+      "title": "Warning – {{cp_name}}",
+      "body": "Connector #{{connector_id}}{{cn_name}} of charge point {{cp_name}} reports an error."
     },
     "site_transaction_started": {
       "eLabel": "Site charging started",

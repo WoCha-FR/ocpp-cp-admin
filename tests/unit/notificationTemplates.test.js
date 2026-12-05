@@ -60,6 +60,30 @@ describe('notificationTemplates — format', () => {
     }, 'en');
     expect(result.corps).toContain('notifications.connector_error.status');
     expect(result.corps).toContain('notifications.connector_error.error_code');
+    expect(result.corps).not.toContain('vendor_error_code');
+  });
+
+  it('connector_error ajoute le code fournisseur quand il est fourni', () => {
+    const result = format('connector_error', {
+      cp_name: 'Station A',
+      status: 'Faulted',
+      error_code: 'OtherError',
+      vendor_error_code: '00C313',
+    }, 'en');
+    expect(result.corps).toContain('notifications.connector_error.vendor_error_code');
+  });
+
+  it('connector_warning : titre et corps propres, détails partagés, statut omis si null', () => {
+    const result = format('connector_warning', {
+      cp_name: 'Station A',
+      connector_id: 1,
+      status: null,
+      error_code: 'HighTemperature',
+    }, 'en');
+    expect(result.titre).toContain('notifications.connector_warning.title');
+    expect(result.corps).toContain('notifications.connector_warning.body');
+    expect(result.corps).toContain('notifications.connector_error.error_code');
+    expect(result.corps).not.toContain('notifications.connector_error.status');
   });
 
   it('transaction_stopped includes energy and duration', () => {

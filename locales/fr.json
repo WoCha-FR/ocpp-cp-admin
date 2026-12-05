@@ -965,6 +965,12 @@
     "filterBlocking": "Pannes (bloquantes)",
     "filterWarning": "Avertissements",
     "colStatus": "Statut",
+    "levelBlockingCp": "Panne borne",
+    "levelBlocking": "Panne connecteur",
+    "levelWarning": "Avertissement",
+    "filterBlocking": "Pannes (bloquantes)",
+    "filterWarning": "Avertissements",
+    "colStatus": "Statut",
     "noEvents": "Aucun événement d'erreur enregistré.",
     "count": "{{count}} événement",
     "count_plural": "{{count}} événements",
@@ -1102,13 +1108,20 @@
       "body": "Le connecteur #{{connector_id}}{{cn_name}} de la borne {{cp_name}} est indisponible."
     },
     "connector_error": {
-      "eLabel": "Connecteur en défaut",
-      "eDesc": "Un connecteur passe en état Faulted ou signale une erreur",
+      "eLabel": "Connecteur en panne",
+      "eDesc": "Un connecteur ou la borne passe en état Faulted (panne bloquante)",
       "title": "Défaut connecteur – {{cp_name}}",
       "body": "Le connecteur #{{connector_id}}{{cn_name}} de la borne {{cp_name}} est en erreur.",
       "status": "Statut : {{status}}",
       "error_code": "Code erreur : {{error_code}}",
+      "vendor_error_code": "Code fournisseur : {{vendor_error_code}}",
       "info": "Info : {{info}}"
+    },
+    "connector_warning": {
+      "eLabel": "Avertissement connecteur",
+      "eDesc": "Un connecteur signale une erreur sans passer en Faulted (la borne peut continuer à charger)",
+      "title": "Avertissement – {{cp_name}}",
+      "body": "Le connecteur #{{connector_id}}{{cn_name}} de la borne {{cp_name}} signale une erreur."
     },
     "site_transaction_started": {
       "eLabel": "Début de recharge sur site",

@@ -1370,7 +1370,8 @@ The application provides an event-driven alert system.
 | Charge point online / offline | Connection state change |
 | **Dead charge point (heartbeat timeout)** | Server-side forced disconnection of a non-responsive charge point |
 | Connector available / unavailable | Connector status change |
-| Connector error | Error reported by a connector |
+| Connector fault | A connector (or the charge point, connector 0) goes `Faulted`: blocking fault |
+| Connector warning | A connector reports an error code without going `Faulted` (e.g. `HighTemperature` during a charge that keeps going); in OCPP 2.0.1, `Problem` without `Faulted` within 5 seconds. If `Faulted` arrives after the warning, a fault notification is sent as well |
 | Repeated authorization rejections | Rejection threshold reached for a badge |
 | Transaction started / ended | Charging activity on a site |
 

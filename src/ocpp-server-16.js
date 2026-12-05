@@ -673,15 +673,26 @@ function register16Handlers(client, loggedHandle) {
           info: safeInfo,
         });
         broadcast('error_event', { chargepoint_id: cp.id }, cp.site_id ?? null);
-        if (checkConnectorErrorCooldown(identity, params.connectorId, safeErrorCode)) {
+        // Faulted = panne bloquante (connector_error) ; code d'erreur sans Faulted (ex.
+        // HighTemperature pendant une charge) = avertissement (connector_warning). Anti-rebond
+        // distinct par niveau : une panne qui suit un avertissement du même code est notifiée.
+        const notifEvent = safeStatus === 'Faulted' ? 'connector_error' : 'connector_warning';
+        if (
+          checkConnectorErrorCooldown(
+            identity,
+            params.connectorId,
+            `${notifEvent}:${safeErrorCode}`
+          )
+        ) {
           notifications
             .emit(
-              'connector_error',
+              notifEvent,
               {
                 identity,
                 connector_id: params.connectorId,
                 status: safeStatus,
                 error_code: safeErrorCode,
+                vendor_error_code: safeVendorErrorCode || null,
                 info: safeInfo || null,
                 cp_name: updatedCp ? updatedCp.cpname : null,
                 cn_name:

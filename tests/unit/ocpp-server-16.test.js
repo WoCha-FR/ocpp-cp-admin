@@ -64,6 +64,7 @@ const mockPendingRemoteStarts = new Map();
 const mockBroadcast = jest.fn();
 const mockTrackRepeatedAuthReject = jest.fn();
 const mockDebounceAvailabilityNotif = jest.fn((identity, connectorId, fn) => fn());
+const mockCheckConnectorErrorCooldown = jest.fn().mockReturnValue(true);
 
 jest.mock('../../src/ocpp-common', () => ({
   broadcast: mockBroadcast,
@@ -72,7 +73,7 @@ jest.mock('../../src/ocpp-common', () => ({
   trackRepeatedAuthReject: mockTrackRepeatedAuthReject,
   registerCallClientImpl: jest.fn(),
   registerHandlersFn: jest.fn(),
-  checkConnectorErrorCooldown: jest.fn().mockReturnValue(true),
+  checkConnectorErrorCooldown: mockCheckConnectorErrorCooldown,
   debounceAvailabilityNotif: mockDebounceAvailabilityNotif,
 }));
 
@@ -1277,15 +1278,55 @@ describe('ocpp-server-16 — StatusNotification', () => {
       null,
       'Unavailable'
     );
+    // Code d'erreur sans Faulted → avertissement
     expect(mockNotifications.emit).toHaveBeenCalledWith(
-      'connector_error',
+      'connector_warning',
       expect.objectContaining({
         status: 'Unavailable',
         error_code: 'OtherError',
+        vendor_error_code: 'err',
         info: 'scriptalert(1)/script',
       }),
       expect.any(Object)
     );
+  });
+
+  it('Faulted → notification connector_error (panne bloquante)', () => {
+    client._handlers['StatusNotification']({
+      connectorId: 1,
+      status: 'Faulted',
+      errorCode: 'OtherError',
+      vendorErrorCode: '00C313',
+    });
+    const types = mockNotifications.emit.mock.calls.map(([type]) => type);
+    expect(types).toContain('connector_error');
+    expect(types).not.toContain('connector_warning');
+    expect(mockNotifications.emit).toHaveBeenCalledWith(
+      'connector_error',
+      expect.objectContaining({ status: 'Faulted', vendor_error_code: '00C313' }),
+      expect.any(Object)
+    );
+  });
+
+  it('code d\'erreur pendant une charge → connector_warning, pas connector_error', () => {
+    client._handlers['StatusNotification']({
+      connectorId: 1,
+      status: 'Charging',
+      errorCode: 'HighTemperature',
+      info: 'High temperature on inlet.',
+    });
+    const types = mockNotifications.emit.mock.calls.map(([type]) => type);
+    expect(types).toContain('connector_warning');
+    expect(types).not.toContain('connector_error');
+  });
+
+  it('anti-rebond distinct par niveau (clé préfixée par l\'événement)', () => {
+    const checkConnectorErrorCooldown = mockCheckConnectorErrorCooldown;
+    checkConnectorErrorCooldown.mockClear();
+    client._handlers['StatusNotification']({ connectorId: 2, status: 'Charging', errorCode: 'HighTemperature' });
+    client._handlers['StatusNotification']({ connectorId: 2, status: 'Faulted', errorCode: 'HighTemperature' });
+    expect(checkConnectorErrorCooldown).toHaveBeenCalledWith('CP001', 2, 'connector_warning:HighTemperature');
+    expect(checkConnectorErrorCooldown).toHaveBeenCalledWith('CP001', 2, 'connector_error:HighTemperature');
   });
 
   it('derives cpstatus from connectors when cpstatus=Unavailable and connector0 absent', () => {
