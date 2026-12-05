@@ -3398,3 +3398,115 @@ describe('database — lot D (H1 / H4 / M7)', () => {
     });
   });
 });
+
+describe("database — dictionnaire des codes d'erreur fournisseur", () => {
+  let cpModelA; // ACME / Model-A
+  let cpModelB; // ACME / Model-B
+  let cpOther; // Other / Model-A
+  let cp201; // ACME / Model-A en 2.0.1
+
+  beforeAll(() => {
+    cpModelA = db.upsertChargepoint('VEC-A', { vendor: 'ACME', model: 'Model-A', cpname: 'Borne A' }).id;
+    cpModelB = db.upsertChargepoint('VEC-B', { vendor: ' acme ', model: 'Model-B', cpname: 'Borne B' }).id;
+    cpOther = db.upsertChargepoint('VEC-O', { vendor: 'Other', model: 'Model-A' }).id;
+    cp201 = db.upsertChargepoint('VEC-201', { vendor: 'ACME', model: 'model-a' }).id;
+    db.createVendorErrorCode({ vendor: 'ACME', model: '', code: '00c313', label: 'Tous modèles' });
+    db.createVendorErrorCode({ vendor: 'ACME', model: 'Model-A', code: '00C313', label: 'Modèle A', details: 'Détail A' });
+    db.createVendorErrorCode({ vendor: 'ACME', model: 'Model-A', code: 'T1', label: 'Tech 2.0.1' });
+  });
+
+  const decoded = (cpId) =>
+    db.getErrorEvents({ chargepoint_id: cpId }).map((e) => [e.vendor_code, e.vendor_code_label]);
+
+  it('createVendorErrorCode normalise le code (majuscules) et refuse un doublon (insensible à la casse)', () => {
+    const all = db.getVendorErrorCodes('acme', '');
+    expect(all).toHaveLength(1);
+    expect(all[0]).toMatchObject({ vendor: 'ACME', model: '', code: '00C313', details: null });
+    expect(() =>
+      db.createVendorErrorCode({ vendor: 'Acme', model: 'MODEL-A', code: '00c313', label: 'x' })
+    ).toThrow(expect.objectContaining({ code: 'SQLITE_CONSTRAINT_UNIQUE' }));
+  });
+
+  it('décodage : modèle exact avant « tous les modèles », casse et espaces ignorés', () => {
+    db.insertErrorEvent(cpModelA, 'status_error', { status: 'Faulted', vendor_error_code: '00c313 ' });
+    db.insertErrorEvent(cpModelB, 'status_error', { status: 'Faulted', vendor_error_code: '00C313' });
+    db.insertErrorEvent(cpOther, 'status_error', { status: 'Faulted', vendor_error_code: '00C313' });
+    db.insertErrorEvent(cpModelA, 'status_error', { status: 'Charging', vendor_error_code: 'UNKNOWN' });
+    expect(decoded(cpModelA)).toEqual([
+      ['UNKNOWN', null],
+      ['00c313', 'Modèle A'],
+    ]);
+    // Model-B n'a pas le code : entrée « tous les modèles » du fabricant
+    expect(decoded(cpModelB)).toEqual([['00C313', 'Tous modèles']]);
+    // Autre fabricant : pas de décodage, même modèle et même code
+    expect(decoded(cpOther)).toEqual([['00C313', null]]);
+  });
+
+  it('décodage 2.0.1 : le techCode (error_code) sert de code fournisseur, pas en 1.6', () => {
+    const id = db.insertErrorEvent(cp201, 'status_error', {
+      ocpp_version: '2.0.1',
+      evse_id: 1,
+      error_code: 't1',
+    });
+    db.insertErrorEvent(cpModelA, 'status_error', { status: 'Faulted', error_code: 'T1' });
+    expect(decoded(cp201)).toEqual([['t1', 'Tech 2.0.1']]);
+    expect(decoded(cpModelA)[0]).toEqual([null, null]);
+    expect(db.getErrorEventById(Number(id))).toMatchObject({ vendor_code_label: 'Tech 2.0.1' });
+  });
+
+  it('getErrorEvents renvoie fabricant et modèle de la borne ; détails du code', () => {
+    const e = db.getErrorEvents({ chargepoint_id: cpModelA }).find((x) => x.vendor_code === '00c313');
+    expect(e).toMatchObject({
+      chargepoint_vendor: 'ACME',
+      chargepoint_model: 'Model-A',
+      vendor_code_details: 'Détail A',
+    });
+  });
+
+  it('lookupVendorErrorCode : même règle que le décodage des alertes', () => {
+    expect(db.lookupVendorErrorCode('ACME', 'Model-A', '00c313').label).toBe('Modèle A');
+    expect(db.lookupVendorErrorCode(' acme ', 'Model-Z', '00C313').label).toBe('Tous modèles');
+    expect(db.lookupVendorErrorCode('Other', 'Model-A', '00C313')).toBeNull();
+    expect(db.lookupVendorErrorCode('ACME', 'Model-A', '')).toBeNull();
+    expect(db.lookupVendorErrorCode(null, null, '00C313')).toBeNull();
+  });
+
+  it('importVendorErrorCodes : fusion (ajout + mise à jour) puis remplacement', () => {
+    const merge = db.importVendorErrorCodes('ACME', 'Model-A', [
+      { code: '00c313', label: 'Modèle A v2', details: null },
+      { code: 'N1', label: 'Nouveau', details: 'd' },
+    ]);
+    expect(merge).toEqual({ added: 1, updated: 1, deleted: 0 });
+    expect(db.getVendorErrorCodes('ACME', 'Model-A').map((c) => [c.code, c.label])).toEqual([
+      ['00C313', 'Modèle A v2'],
+      ['N1', 'Nouveau'],
+      ['T1', 'Tech 2.0.1'],
+    ]);
+    const replace = db.importVendorErrorCodes('ACME', 'Model-A', [{ code: 'R1', label: 'Seul' }], 'replace');
+    expect(replace).toEqual({ added: 1, updated: 0, deleted: 3 });
+    expect(db.getVendorErrorCodes('ACME', 'Model-A').map((c) => c.code)).toEqual(['R1']);
+    // Les autres couples ne sont pas touchés
+    expect(db.getVendorErrorCodes('ACME', '')).toHaveLength(1);
+  });
+
+  it('update / delete', () => {
+    const [r1] = db.getVendorErrorCodes('ACME', 'Model-A');
+    const up = db.updateVendorErrorCode(r1.id, { code: 'r2', label: 'Renommé', details: '  ' });
+    expect(up).toMatchObject({ code: 'R2', label: 'Renommé', details: null });
+    expect(db.deleteVendorErrorCode(r1.id)).toBe(1);
+    expect(db.getVendorErrorCodeById(r1.id)).toBeUndefined();
+  });
+
+  it('getVendorErrorCodeModels : couples des bornes et du dictionnaire, bornes du fabricant pour « tous les modèles »', () => {
+    const models = db.getVendorErrorCodeModels();
+    const find = (v, m) =>
+      models.find((c) => c.vendor.toLowerCase() === v.toLowerCase() && c.model.toLowerCase() === m.toLowerCase());
+    expect(find('ACME', '')).toMatchObject({ codes: 1 });
+    expect(find('ACME', '').chargepoints.map((c) => c.name).sort()).toEqual(['Borne A', 'Borne B', 'VEC-201']);
+    // Model-A et model-a : un seul couple (casse ignorée)
+    expect(models.filter((c) => c.vendor.toLowerCase() === 'acme' && c.model.toLowerCase() === 'model-a')).toHaveLength(1);
+    expect(find('ACME', 'Model-A').chargepoints).toHaveLength(2);
+    expect(find('ACME', 'Model-B')).toMatchObject({ codes: 0, chargepoints: [{ id: cpModelB, name: 'Borne B' }] });
+    expect(find('Other', 'Model-A')).toMatchObject({ codes: 0 });
+  });
+});

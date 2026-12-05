@@ -177,6 +177,10 @@ function notifyConnectorFault(identity, fault) {
         connector_id: fault.connectorId,
         status: fault.status ?? null,
         error_code: errorCode,
+        // techCode = code fournisseur en 2.0.1 : signification tirée du dictionnaire
+        vendor_error_label: fault.errorCode
+          ? (db.lookupVendorErrorCode(cp?.vendor, cp?.model, fault.errorCode)?.label ?? null)
+          : null,
         info: fault.info || null,
         cp_name: cp?.cpname ?? null,
         cn_name:

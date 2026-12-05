@@ -50,6 +50,7 @@ const mockDb = {
   fulfillReservationByEvseAndIdTag: jest.fn(() => 0),
   updateReservationStatus: jest.fn(),
   insertErrorEvent: jest.fn(),
+  lookupVendorErrorCode: jest.fn(() => null),
   updateErrorEvent: jest.fn(),
   updateConnectorCnstatus: jest.fn(),
   createIdTag: jest.fn(),
@@ -3014,6 +3015,17 @@ describe('ocpp-server-201 — défaut connecteur (Faulted + Problem)', () => {
     expect(connectorErrorNotifs()).toHaveLength(0);
     expect(connectorWarningNotifs()[0][1]).toEqual(expect.objectContaining({
       error_code: 'PowerMeterFailure', status: null,
+    }));
+  });
+
+  it('techCode connu du dictionnaire (fabricant + modèle) : signification dans la notification', () => {
+    mockDb.getChargepointByIdentity.mockReturnValue({ id: 1, site_id: 3, cpname: 'Borne', vendor: 'ACME', model: 'M1' });
+    mockDb.lookupVendorErrorCode.mockReturnValueOnce({ code: 'POWERMETERFAILURE', label: 'Compteur en défaut' });
+    client._handlers['NotifyEvent'](problem('true'));
+    jest.advanceTimersByTime(5000);
+    expect(mockDb.lookupVendorErrorCode).toHaveBeenCalledWith('ACME', 'M1', 'PowerMeterFailure');
+    expect(connectorWarningNotifs()[0][1]).toEqual(expect.objectContaining({
+      vendor_error_label: 'Compteur en défaut',
     }));
   });
 

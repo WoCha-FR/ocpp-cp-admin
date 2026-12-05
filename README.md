@@ -32,6 +32,7 @@ OCPP CP Admin enables monitoring and managing electric vehicle charging infrastr
 - [Getting Started](#getting-started)
 - [Energy Tariffs](#energy-tariffs)
 - [Business / Personal Badges and Reimbursement Exports](#business--personal-badges-and-reimbursement-exports)
+- [Vendor Error Codes](#vendor-error-codes)
 - [Data Lifecycle](#data-lifecycle)
   - [Principles](#principles)
   - [Rules per item](#rules-per-item)
@@ -91,6 +92,7 @@ OCPP CP Admin enables monitoring and managing electric vehicle charging infrastr
 ### Error Event History
 - Persistent log of hardware/network errors: `StatusNotification` faults, disconnections (after grace period), heartbeat timeouts
 - Connector errors are classified from the status received with the error code: **Charge point fault** (`Faulted` on connector 0), **Connector fault** (`Faulted`) or **Warning** (error code without `Faulted`, e.g. `HighTemperature` during a charge that keeps going; in OCPP 2.0.1, `Problem` without a `Faulted` status). The *Status* column shows the OCPP status at the time of the alert
+- Meaning of vendor codes (`vendorErrorCode` 1.6, `techCode` 2.0.1) shown below the code, based on the charge point's vendor and model — see [Vendor Error Codes](#vendor-error-codes)
 - Global view filterable by charge point, event type, OCPP version, and date range
 - Accessible to managers and admins
 - Real-time updates via WebSocket
@@ -149,6 +151,7 @@ OCPP CP Admin enables monitoring and managing electric vehicle charging infrastr
 - Daily automatic retention (configurable durations, preview of what would be deleted) — see [Automatic retention](#automatic-retention)
 - Raw OCPP console: send any command with arbitrary JSON parameters to a connected charge point, with an in-session history
 - Comparison of OCPP parameters between charge points of the same OCPP version, with discrepancies highlighted and forced (override) values flagged
+- Vendor error code dictionary per vendor and model: manual entry, CSV import / export — see [Vendor Error Codes](#vendor-error-codes)
 - Restricted to administrators only
 
 ---
@@ -1020,6 +1023,43 @@ Example: a company with a headquarters and charge points at three employees' hom
 
 ---
 
+## Vendor Error Codes
+
+Charge points often send an error with a **vendor-specific code** (`vendorErrorCode` in OCPP 1.6, `techCode` of the `NotifyEvent` in OCPP 2.0.1), for example `00C313`. The vendor code dictionary gives their meaning: the **Alerts** page, the charge point page and the fault / warning notifications then show the label next to the code, without looking it up in the vendor's documentation.
+
+### Vendor and model
+
+- Codes are stored per **vendor + model**, as the charge point sends them in its `BootNotification` (shown on its page), because the code table differs between models of the same vendor. Vendor, model and code are compared case-insensitively.
+- An **"All models"** list for a vendor is used when the charge point's exact model does not have the code. The exact model always takes precedence.
+- Codes are kept as text, in upper case: leading zeros are preserved (`004001`).
+
+### Managing the dictionary
+
+**System Administration** page > **Vendor codes** tab (administrators):
+- Choose the vendor / model pair: the pairs of known charge points are listed, with the charge points concerned; **Other vendor / model** lets you enter one before a charge point of that model is connected.
+- **Add / Edit / Delete** a code manually (code, label, optional details), or **Add this code** straight from an alert whose code is unknown.
+- **Import a CSV** for the selected pair: **Merge** (adds new codes, updates existing ones) or **Replace** (first deletes all codes of the pair). A report gives the codes added and updated, and the rejected lines with their number and reason.
+- **Export as CSV** (same format, re-importable) and **Download the template**.
+
+### CSV file format
+
+```csv
+code;label;details
+00C313;Stop charging at CurrentDemand;
+004005;Temperature of air inlet or input contactor is higher than workable range;Check the air filters
+```
+
+- First line: header with the **`code`** and **`label`** columns (required) and **`details`** (optional), in any order, case and spaces ignored. Other columns are ignored. Without `code` or `label`, the file is refused.
+- Separator `;` or `,` (detected automatically), CSV quotes accepted. Empty lines and empty columns added by Excel (`;;;;`) are ignored.
+- A line without a code or a label is rejected. If a code appears twice, the last line wins (warning in the report).
+- UTF-8 encoding recommended (from Excel: *Save As > CSV UTF-8*). A Windows-1252 file (Excel's plain "CSV") is read with a warning.
+- 1 MB and 5,000 lines maximum.
+- Vendor file with other column names (for example `Alarm code;Description`): rename the header to `code;label` before importing.
+
+The dictionary is stored in the database (`vendor_error_codes` table): it is included in the backup.
+
+---
+
 ## Data Lifecycle
 
 ### Principles
@@ -1109,7 +1149,7 @@ Full access to all features:
 - View all transactions and OCPP messages
 - Global CSV export
 - Energy tariffs of every site
-- Exclusive access to the System Administration page (system info/backup, data cleanup, raw OCPP console, OCPP parameter comparison)
+- Exclusive access to the System Administration page (system info/backup, data cleanup, raw OCPP console, OCPP parameter comparison, vendor error codes)
 - Can also be a user on one or more sites
 
 ### Manager (`manager`)
@@ -1142,7 +1182,9 @@ Limited access for charging:
 
 | Method | Endpoint | Access | Description |
 |---|---|---|---|
-| `GET` | `/api/error-events` | manager+ | Paginated error event log. Query params: `chargepoint_id`, `event_type` (`status_error`\|`disconnect`\|`heartbeat_timeout`\|`security_event`\|`notify_event`), `ocpp_version` (`1.6`\|`2.0.1`), `from`, `to` (ISO 8601), `limit` (max 500), `offset` |
+| `GET` | `/api/error-events` | manager+ | Paginated error event log. Query params: `chargepoint_id`, `event_type` (`status_error`\|`disconnect`\|`heartbeat_timeout`\|`security_event`\|`notify_event`), `level` (`blocking`\|`warning`), `ocpp_version` (`1.6`\|`2.0.1`), `from`, `to` (ISO 8601), `limit` (max 500), `offset`. Each event has `level` (`blocking_cp`\|`blocking`\|`warning` for a connector error) and `vendor_code`, `vendor_code_label`, `vendor_code_details` (vendor code and its meaning) |
+| `GET` | `/api/vendor-error-codes?vendor=&model=` | admin | Dictionary codes for a vendor + model (empty `model` = all models). `GET /api/vendor-error-codes/models`: vendor / model pairs (charge points and dictionary). `POST /api/vendor-error-codes`, `PUT` / `DELETE /api/vendor-error-codes/:id`: manual entry (`409 ERR_VENDOR_CODE_EXISTS` if the code already exists) |
+| `POST` | `/api/vendor-error-codes/import?vendor=&model=&mode=` | admin | CSV import (raw body, 1 MB max.), `mode` `merge` (default) or `replace`. Returns `added`, `updated`, `deleted`, `rejected[]` (`line`, `reason`), `warnings[]`. `GET /api/vendor-error-codes/template.csv`: template; `GET /api/vendor-error-codes/export.csv?vendor=&model=`: export |
 | `GET` | `/api/transactions`, `/api/transactions/csv`, `/api/user/transactions`, `/api/user/transactions/stats`, `/api/user/transactions/csv` | manager+ / user | Accept a `category` filter (`pro`\|`perso`) on the badge used for the session, and a `status` filter (`Active`\|`Completed`\|`Rejected`). Refused (`Rejected`) sessions are only returned when explicitly filtered |
 | `GET` | `/api/sites/:siteId/tariff` | manager of the site / admin | Tariff of a site: `currency`, `timezone` and `grids[]` (first the "since the beginning" grid with `valid_from: null`, then the dated grids); each grid has `default_price_per_kwh` and `periods[]` (`label`, `days` as ISO weekdays `1`–`7`, `start_time`, `end_time`, `price_per_kwh`). `default_price_per_kwh` / `periods` at the root = "since the beginning" grid |
 | `PUT` | `/api/sites/:siteId/tariff` | manager of the site / admin | Atomically replaces the tariff (`grids[]`; without `grids`, only the "since the beginning" grid is replaced). `dry_run: true` returns the preview of closed sessions whose cost would change; without `confirm: true`, such a change is refused (`409 ERR_TARIFF_RECALC_CONFIRM_REQUIRED` with the preview). `400` with `ERR_TARIFF_*` codes when invalid. `409 ERR_SITE_ARCHIVED` on an archived site |
@@ -1371,7 +1413,7 @@ The application provides an event-driven alert system.
 | **Dead charge point (heartbeat timeout)** | Server-side forced disconnection of a non-responsive charge point |
 | Connector available / unavailable | Connector status change |
 | Connector fault | A connector (or the charge point, connector 0) goes `Faulted`: blocking fault |
-| Connector warning | A connector reports an error code without going `Faulted` (e.g. `HighTemperature` during a charge that keeps going); in OCPP 2.0.1, `Problem` without `Faulted` within 5 seconds. If `Faulted` arrives after the warning, a fault notification is sent as well |
+| Connector warning | A connector reports an error code without going `Faulted` (e.g. `HighTemperature` during a charge that keeps going); in OCPP 2.0.1, `Problem` without `Faulted` within 5 seconds. If `Faulted` arrives after the warning, a fault notification is sent as well. Both notifications give the vendor code and its meaning when it is in the [dictionary](#vendor-error-codes) |
 | Repeated authorization rejections | Rejection threshold reached for a badge |
 | Transaction started / ended | Charging activity on a site |
 
@@ -1601,6 +1643,7 @@ backup:
 | `charging_profiles` | Charging profiles applied to charge points |
 | `reservations` | Active and historical connector reservations |
 | `error_events` | Persistent log of hardware/network errors (StatusNotification faults, disconnections, heartbeat timeouts, security events, alerting device events) |
+| `vendor_error_codes` | Vendor error code dictionary: vendor, model (`''` = all models), code, label, details |
 | `notification_preferences` / `push_subscriptions` / `notification_log` | Notification preferences per user and channel, Web Push subscriptions, sent notifications |
 
 ---

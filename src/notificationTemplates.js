@@ -31,6 +31,10 @@ function format(event, data, lang = 'fr') {
       ...opts,
       vendor_error_code: data.vendor_error_code,
     }),
+    line('notifications.connector_error.vendor_error_label', data.vendor_error_label, {
+      ...opts,
+      label: data.vendor_error_label,
+    }),
     line('notifications.connector_error.info', data.info, { ...opts, info: data.info }),
   ];
 

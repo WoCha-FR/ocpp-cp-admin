@@ -3398,11 +3398,161 @@ function updateErrorEvent(id, { status, error_code, info, connector_id } = {}) {
   ).run(status ?? null, error_code ?? null, info ?? null, connector_id ?? null, id);
 }
 
+// ── Dictionnaire des codes d'erreur fournisseur ──
+// Code fournisseur d'une erreur connecteur : vendorErrorCode en 1.6, techCode (stocké dans
+// error_code) en 2.0.1. Recherche par fabricant + modèle de la borne ; une entrée du modèle
+// exact passe avant l'entrée « tous les modèles » (model = ''). Comparaisons insensibles à la
+// casse (colonnes COLLATE NOCASE).
+const VENDOR_CODE_EXPR = `NULLIF(TRIM(COALESCE(NULLIF(TRIM(ee.vendor_error_code), ''),
+  CASE WHEN ee.ocpp_version = '2.0.1' AND ee.event_type = 'status_error' THEN ee.error_code END)), '')`;
+const VENDOR_CODE_JOIN = `LEFT JOIN vendor_error_codes vec ON vec.id = (
+      SELECT v.id FROM vendor_error_codes v
+      WHERE v.vendor = TRIM(cp.vendor) AND v.model IN (TRIM(COALESCE(cp.model, '')), '')
+        AND v.code = ${VENDOR_CODE_EXPR}
+      ORDER BY v.model = '' LIMIT 1)`;
+const VENDOR_CODE_COLUMNS = `${VENDOR_CODE_EXPR} AS vendor_code, vec.label AS vendor_code_label, vec.details AS vendor_code_details`;
+
+const normVendor = (v) => String(v ?? '').trim();
+const normCode = (c) =>
+  String(c ?? '')
+    .trim()
+    .toUpperCase();
+
+// Libellé d'un code pour une borne (fiche borne, notifications) ; null si inconnu
+function lookupVendorErrorCode(vendor, model, code) {
+  if (!normVendor(vendor) || !normCode(code)) return null;
+  return (
+    db
+      .prepare(
+        `SELECT code, label, details FROM vendor_error_codes
+         WHERE vendor = ? AND model IN (?, '') AND code = ?
+         ORDER BY model = '' LIMIT 1`
+      )
+      .get(normVendor(vendor), normVendor(model), normCode(code)) || null
+  );
+}
+
+function getVendorErrorCodes(vendor, model) {
+  return db
+    .prepare(
+      `SELECT * FROM vendor_error_codes WHERE vendor = ? AND model = ? ORDER BY code COLLATE NOCASE`
+    )
+    .all(normVendor(vendor), normVendor(model));
+}
+
+function getVendorErrorCodeById(id) {
+  return db.prepare('SELECT * FROM vendor_error_codes WHERE id = ?').get(id);
+}
+
+// Couples fabricant / modèle : ceux des bornes (avec les bornes concernées) et ceux du
+// dictionnaire (avec le nombre de codes). Un couple « tous les modèles » (model = '') n'existe
+// que dans le dictionnaire ; ses bornes sont celles du fabricant.
+function getVendorErrorCodeModels() {
+  const couples = new Map();
+  const keyOf = (vendor, model) => `${vendor.toLowerCase()}\u0000${model.toLowerCase()}`;
+  const get = (vendor, model) => {
+    const key = keyOf(vendor, model);
+    if (!couples.has(key)) couples.set(key, { vendor, model, codes: 0, chargepoints: [] });
+    return couples.get(key);
+  };
+  const dict = db
+    .prepare(
+      'SELECT vendor, model, COUNT(*) AS codes FROM vendor_error_codes GROUP BY vendor, model'
+    )
+    .all();
+  for (const d of dict) get(d.vendor, d.model).codes = d.codes;
+  const cps = db
+    .prepare(
+      `SELECT id, identity, cpname, TRIM(vendor) AS vendor, TRIM(COALESCE(model, '')) AS model
+       FROM chargepoints WHERE TRIM(COALESCE(vendor, '')) <> '' ORDER BY cpname COLLATE NOCASE`
+    )
+    .all();
+  for (const cp of cps) {
+    const entry = { id: cp.id, name: cp.cpname || cp.identity };
+    get(cp.vendor, cp.model).chargepoints.push(entry);
+    const all = couples.get(keyOf(cp.vendor, ''));
+    if (all && cp.model !== '') all.chargepoints.push(entry);
+  }
+  return [...couples.values()].sort(
+    (a, b) =>
+      a.vendor.localeCompare(b.vendor, undefined, { sensitivity: 'base' }) ||
+      a.model.localeCompare(b.model, undefined, { sensitivity: 'base' })
+  );
+}
+
+function createVendorErrorCode({ vendor, model, code, label, details }) {
+  const info = db
+    .prepare(
+      'INSERT INTO vendor_error_codes (vendor, model, code, label, details) VALUES (?, ?, ?, ?, ?)'
+    )
+    .run(
+      normVendor(vendor),
+      normVendor(model),
+      normCode(code),
+      label.trim(),
+      details?.trim() || null
+    );
+  return getVendorErrorCodeById(info.lastInsertRowid);
+}
+
+function updateVendorErrorCode(id, { code, label, details }) {
+  db.prepare(
+    `UPDATE vendor_error_codes SET code = ?, label = ?, details = ?, updated_at = datetime('now')
+     WHERE id = ?`
+  ).run(normCode(code), label.trim(), details?.trim() || null, id);
+  return getVendorErrorCodeById(id);
+}
+
+function deleteVendorErrorCode(id) {
+  return db.prepare('DELETE FROM vendor_error_codes WHERE id = ?').run(id).changes;
+}
+
+// Import d'un fichier pour un couple fabricant + modèle, dans une transaction.
+// merge : ajoute les nouveaux codes et met à jour les existants ; replace : supprime d'abord
+// tous les codes du couple. Retourne { added, updated, deleted }.
+function importVendorErrorCodes(vendor, model, rows, mode = 'merge') {
+  const v = normVendor(vendor);
+  const m = normVendor(model);
+  const find = db.prepare(
+    'SELECT id FROM vendor_error_codes WHERE vendor = ? AND model = ? AND code = ?'
+  );
+  const insert = db.prepare(
+    'INSERT INTO vendor_error_codes (vendor, model, code, label, details) VALUES (?, ?, ?, ?, ?)'
+  );
+  const update = db.prepare(
+    `UPDATE vendor_error_codes SET label = ?, details = ?, updated_at = datetime('now') WHERE id = ?`
+  );
+  return db.transaction(() => {
+    let deleted = 0;
+    if (mode === 'replace') {
+      deleted = db
+        .prepare('DELETE FROM vendor_error_codes WHERE vendor = ? AND model = ?')
+        .run(v, m).changes;
+    }
+    let added = 0;
+    let updated = 0;
+    for (const r of rows) {
+      const code = normCode(r.code);
+      const existing = find.get(v, m, code);
+      if (existing) {
+        update.run(r.label, r.details ?? null, existing.id);
+        updated++;
+      } else {
+        insert.run(v, m, code, r.label, r.details ?? null);
+        added++;
+      }
+    }
+    return { added, updated, deleted };
+  })();
+}
+
 function getErrorEvents(filters = {}) {
-  let query = `SELECT ee.*, cp.identity AS chargepoint_identity, cp.cpname AS chargepoint_name, cp.site_id, s.sname AS site_name
+  let query = `SELECT ee.*, cp.identity AS chargepoint_identity, cp.cpname AS chargepoint_name, cp.site_id, s.sname AS site_name,
+      cp.vendor AS chargepoint_vendor, cp.model AS chargepoint_model, ${VENDOR_CODE_COLUMNS}
     FROM error_events ee
     LEFT JOIN chargepoints cp ON cp.id = ee.chargepoint_id
     LEFT JOIN sites s ON s.id = cp.site_id
+    ${VENDOR_CODE_JOIN}
     WHERE 1=1`;
   const params = [];
   if (filters.chargepoint_id) {
@@ -3454,9 +3604,10 @@ function getErrorEvents(filters = {}) {
 function getErrorEventById(id) {
   return db
     .prepare(
-      `SELECT ee.*, cp.site_id
+      `SELECT ee.*, cp.site_id, ${VENDOR_CODE_COLUMNS}
      FROM error_events ee
      LEFT JOIN chargepoints cp ON cp.id = ee.chargepoint_id
+     ${VENDOR_CODE_JOIN}
      WHERE ee.id = ?`
     )
     .get(id);
@@ -4253,6 +4404,14 @@ module.exports = {
   getErrorEvents,
   getErrorEventById,
   deleteErrorEvent,
+  lookupVendorErrorCode,
+  getVendorErrorCodes,
+  getVendorErrorCodeById,
+  getVendorErrorCodeModels,
+  createVendorErrorCode,
+  updateVendorErrorCode,
+  deleteVendorErrorCode,
+  importVendorErrorCodes,
   upsertEvse,
   getEvsesByChargepoint,
   updateEvseName,

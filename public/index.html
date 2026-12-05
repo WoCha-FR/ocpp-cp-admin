@@ -400,10 +400,12 @@ async function loadFlatpickrLocale(lang) {
 //  API HELPERS
 // ══════════════════════════════════════
 async function api(method, path, body) {
-  const opts = { method, headers: { 'Content-Type': 'application/json' } };
+  // Fichier (import CSV) : envoyé tel quel, sans conversion JSON
+  const isFile = body instanceof Blob;
+  const opts = { method, headers: { 'Content-Type': isFile ? 'text/csv' : 'application/json' } };
   const xsrfCookie = document.cookie.split(';').map(c => c.trim()).find(c => c.startsWith('XSRF-TOKEN='));
   if (xsrfCookie) opts.headers['X-XSRF-Token'] = decodeURIComponent(xsrfCookie.slice('XSRF-TOKEN='.length));
-  if (body) opts.body = JSON.stringify(body);
+  if (body) opts.body = isFile ? body : JSON.stringify(body);
   const res = await fetch('/api' + path, opts);
   const data = await res.json();
   if (!res.ok) {
@@ -1844,7 +1846,7 @@ async function renderDetailTabBorne(cp) {
           ${cp.error_code && cp.error_code !== 'NoError' ? `
           <div class="detail-row"><span class="detail-label">${t('chargepoint.cpError')}</span><span class="detail-value"><span class="badge badge-red">${escapeHtml(cp.error_code)}</span></span></div>
           ${cp.error_info ? `<div class="detail-row"><span class="detail-label">${t('chargepoint.cpErrorDetails')}</span><span class="detail-value">${escapeHtml(cp.error_info)}</span></div>` : ''}
-          ${cp.vendor_error_code ? `<div class="detail-row"><span class="detail-label">${t('chargepoint.cpErrorVendor')}</span><span class="detail-value">${escapeHtml(cp.vendor_error_code)}</span></div>` : ''}
+          ${cp.vendor_error_code ? `<div class="detail-row"><span class="detail-label">${t('chargepoint.cpErrorVendor')}</span><span class="detail-value">${escapeHtml(cp.vendor_error_code)}${cp.vendor_code_label ? ` — ${escapeHtml(cp.vendor_code_label)}` : ''}${cp.vendor_code_details ? `<div class="td-meta">${escapeHtml(cp.vendor_code_details)}</div>` : ''}</span></div>` : ''}
         ` : `<div class="detail-row"><span class="text-muted">${t('chargepoint.cpNoError')}</span></div>`}
         </div>
         ${canManage() ? `
@@ -5523,6 +5525,20 @@ async function renderErrorEvents(keepState = false) {
       return `<span class="badge">${escapeHtml(type)}</span>`;
     }
 
+    // Code fournisseur (vendorErrorCode 1.6, techCode 2.0.1) et sa signification (dictionnaire
+    // fabricant + modèle) ; code inconnu : l'admin peut l'ajouter depuis l'alerte
+    function vendorCodeMeaning(e) {
+      if (e.vendor_code_label) {
+        return `<div class="td-meta vendor-code-label"${e.vendor_code_details ? ` title="${escapeAttr(e.vendor_code_details)}"` : ''}>${escapeHtml(e.vendor_code_label)}${e.vendor_code_details ? ' ⓘ' : ''}</div>`;
+      }
+      if (currentUser.role === 'admin' && e.vendor_code && e.chargepoint_vendor) {
+        return `<div><a href="#" class="td-meta" data-onclick="openVendorCodeModalFromAlert(${jsArg(e.chargepoint_vendor)}, ${jsArg(e.chargepoint_model || '')}, ${jsArg(e.vendor_code)})">+ ${t('vendorCodes.addThisCode')}</a></div>`;
+      }
+      return '';
+    }
+    // En 2.0.1, le code fournisseur est le code d'erreur (techCode) : signification sous celui-ci
+    const decodeInErrorCode = (e) => !e.vendor_error_code && !!e.vendor_code;
+
     document.getElementById('pageContent').innerHTML = `
     <div class="card card-filters">
       <div class="card-header"><h3>🔍 ${t('filters.filter')}${activeFilterCount ? ` (${t('filters.nbfilter', { count: activeFilterCount })})` : ''}</h3></div>
@@ -5601,8 +5617,8 @@ async function renderErrorEvents(keepState = false) {
               <td>${e.evse_id != null ? 'EVSE #' + e.evse_id + (e.connector_id != null ? ' · #' + e.connector_id : '') : (e.connector_id != null ? '#' + e.connector_id : '<span class="text-muted">-</span>')}</td>
               <td>${eventTypeBadge(e)}</td>
               <td>${e.status ? `<span class="badge ${statusBadgeClass(e.status)}">${escapeHtml(e.status)}</span>` : '<span class="text-muted">-</span>'}</td>
-              <td>${e.error_code ? `<code>${escapeHtml(e.error_code)}</code>` : (e.tech_code ? `<code>${escapeHtml(e.tech_code)}</code>` : '<span class="text-muted">-</span>')}</td>
-              <td>${e.vendor_error_code ? escapeHtml(e.vendor_error_code) : '<span class="text-muted">-</span>'}</td>
+              <td>${e.error_code ? `<code>${escapeHtml(e.error_code)}</code>${decodeInErrorCode(e) ? vendorCodeMeaning(e) : ''}` : (e.tech_code ? `<code>${escapeHtml(e.tech_code)}</code>` : '<span class="text-muted">-</span>')}</td>
+              <td>${e.vendor_error_code ? `${escapeHtml(e.vendor_error_code)}${vendorCodeMeaning(e)}` : '<span class="text-muted">-</span>'}</td>
               <td style="max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${e.info ? escapeAttr(e.info) : ''}">${e.info ? escapeHtml(e.info) : '<span class="text-muted">-</span>'}</td>
               ${appSettings.v16Enabled && appSettings.v201Enabled ? `<td><span class="badge badge-blue">${escapeHtml(e.ocpp_version)}</span></td>` : ''}
               ${canManage() ? `<td><button class="btn btn-danger btn-sm" data-onclick="withBtn(this, () => deleteErrorEvent(${e.id}))">${t('common.delete')}</button></td>` : ''}
@@ -6735,6 +6751,7 @@ async function renderAdmin() {
       <button class="tab ${currentAdminTab === 'cleanup' ? 'active' : ''}" data-onclick="switchAdminTab('cleanup')">${t('admin.tabCleanup')}</button>
       <button class="tab ${currentAdminTab === 'console' ? 'active' : ''}" data-onclick="switchAdminTab('console')">${t('admin.tabConsole')}</button>
       <button class="tab ${currentAdminTab === 'compare' ? 'active' : ''}" data-onclick="switchAdminTab('compare')">${t('admin.tabCompare')}</button>
+      <button class="tab ${currentAdminTab === 'vendorcodes' ? 'active' : ''}" data-onclick="switchAdminTab('vendorcodes')">${t('admin.tabVendorCodes')}</button>
     </div>
     <div id="adminTabContent"></div>`;
   document.getElementById('pageContent').innerHTML = html;
@@ -6743,6 +6760,7 @@ async function renderAdmin() {
   if (currentAdminTab === 'cleanup') await renderAdminTabCleanup();
   if (currentAdminTab === 'console') await renderAdminTabConsole();
   if (currentAdminTab === 'compare') await renderAdminTabCompare();
+  if (currentAdminTab === 'vendorcodes') await renderAdminTabVendorCodes();
 }
 
 function switchAdminTab(tab) {
@@ -6755,6 +6773,7 @@ function switchAdminTab(tab) {
   if (tab === 'cleanup') renderAdminTabCleanup();
   if (tab === 'console') renderAdminTabConsole();
   if (tab === 'compare') renderAdminTabCompare();
+  if (tab === 'vendorcodes') renderAdminTabVendorCodes();
 }
 
 async function renderAdminTabInfo() {
@@ -7124,6 +7143,323 @@ function clearConsoleHistory() {
 // ── Onglet Comparaison des paramètres OCPP ──
 let _compareChargepoints = [];
 let _compareSelectedIds = [];
+
+// ── Onglet Codes fournisseur (dictionnaire des codes d'erreur, clé fabricant + modèle) ──
+let _vendorCouples = [];
+let _vendorCoupleSel = null; // { vendor, model } ; model '' = tous les modèles du fabricant
+let _vendorCodes = [];
+let _vendorCodeModalCtx = null;
+
+const sameText = (a, b) => String(a ?? '').toLowerCase() === String(b ?? '').toLowerCase();
+const sameCouple = (c, vendor, model) => sameText(c.vendor, vendor) && sameText(c.model, model);
+
+function vendorCoupleLabel(vendor, model) {
+  return `${vendor} — ${model || t('vendorCodes.allModels')}`;
+}
+
+async function renderAdminTabVendorCodes() {
+  const contentEl = document.getElementById('adminTabContent');
+  let couples;
+  try {
+    couples = await api('GET', '/vendor-error-codes/models');
+  } catch (err) {
+    contentEl.innerHTML = `<div class="alert alert-danger">${escapeHtml(err.message)}</div>`;
+    return;
+  }
+  // Entrée « tous les modèles » proposée pour chaque fabricant connu, même sans code
+  for (const vendor of [...new Set(couples.map(c => c.vendor.toLowerCase()))]) {
+    const sample = couples.find(c => c.vendor.toLowerCase() === vendor);
+    if (!couples.some(c => sameCouple(c, vendor, ''))) {
+      const cps = couples.filter(c => sameText(c.vendor, vendor)).flatMap(c => c.chargepoints);
+      couples.push({ vendor: sample.vendor, model: '', codes: 0, chargepoints: cps });
+    }
+  }
+  // Couple ajouté à la main (« Autre fabricant / modèle ») et encore sans code : conservé
+  if (_vendorCoupleSel && !couples.some(c => sameCouple(c, _vendorCoupleSel.vendor, _vendorCoupleSel.model))) {
+    couples.push({ ..._vendorCoupleSel, codes: 0, chargepoints: [] });
+  }
+  couples.sort((a, b) => a.vendor.localeCompare(b.vendor, undefined, { sensitivity: 'base' })
+    || (a.model === '' ? -1 : b.model === '' ? 1 : a.model.localeCompare(b.model, undefined, { sensitivity: 'base' })));
+  _vendorCouples = couples;
+  if (!_vendorCoupleSel && couples.length) {
+    // Par défaut : le premier couple qui a des codes, sinon le premier modèle de borne
+    const first = couples.find(c => c.codes > 0) || couples.find(c => c.model !== '') || couples[0];
+    _vendorCoupleSel = { vendor: first.vendor, model: first.model };
+  }
+  const selIdx = _vendorCoupleSel ? couples.findIndex(c => sameCouple(c, _vendorCoupleSel.vendor, _vendorCoupleSel.model)) : -1;
+  contentEl.innerHTML = `
+    <div class="card">
+      <div class="card-header"><h3>${t('vendorCodes.title')}</h3></div>
+      <div style="padding:12px 16px">
+        <p class="text-muted">${t('vendorCodes.hint')}</p>
+        <div class="msg-filters">
+          <div class="form-group">
+            <label for="vendorCoupleSelect">${t('vendorCodes.couple')}</label>
+            ${couples.length ? `
+            <select id="vendorCoupleSelect" data-onchange="selectVendorCouple(this.value)">
+              ${couples.map((c, i) => `<option value="${i}" ${i === selIdx ? 'selected' : ''}>${escapeHtml(vendorCoupleLabel(c.vendor, c.model))} (${t('vendorCodes.codeCount', { count: c.codes })})</option>`).join('')}
+            </select>` : `<p class="text-muted">${t('vendorCodes.noCouple')}</p>`}
+          </div>
+          <button class="btn btn-outline btn-sm" data-onclick="openVendorCoupleModal()">+ ${t('vendorCodes.newCouple')}</button>
+        </div>
+        <div id="vendorCoupleInfo" class="td-meta"></div>
+      </div>
+    </div>
+    <div class="card" id="vendorCodesCard"></div>`;
+  await refreshVendorCodes();
+}
+
+function selectVendorCouple(idx) {
+  const c = _vendorCouples[Number(idx)];
+  if (!c) return;
+  _vendorCoupleSel = { vendor: c.vendor, model: c.model };
+  refreshVendorCodes();
+}
+
+async function refreshVendorCodes() {
+  const card = document.getElementById('vendorCodesCard');
+  const infoEl = document.getElementById('vendorCoupleInfo');
+  if (!card) return;
+  if (!_vendorCoupleSel) {
+    card.innerHTML = '';
+    return;
+  }
+  const { vendor, model } = _vendorCoupleSel;
+  const couple = _vendorCouples.find(c => sameCouple(c, vendor, model));
+  const cps = couple?.chargepoints || [];
+  if (infoEl) {
+    infoEl.textContent = cps.length
+      ? t('vendorCodes.chargepoints', { list: [...new Set(cps.map(cp => cp.name))].join(', ') })
+      : t('vendorCodes.noChargepoints');
+  }
+  try {
+    _vendorCodes = await api('GET', `/vendor-error-codes?vendor=${encodeURIComponent(vendor)}&model=${encodeURIComponent(model)}`);
+  } catch (err) {
+    card.innerHTML = `<div class="alert alert-danger">${escapeHtml(err.message)}</div>`;
+    return;
+  }
+  card.innerHTML = `
+    <div class="card-header">
+      <h3>${escapeHtml(vendorCoupleLabel(vendor, model))} · ${t('vendorCodes.codeCount', { count: _vendorCodes.length })}</h3>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <button class="btn btn-primary btn-sm" data-onclick="openVendorCodeModal()">+ ${t('vendorCodes.add')}</button>
+        <button class="btn btn-secondary btn-sm" data-onclick="openVendorImportModal()">📤 ${t('vendorCodes.import')}</button>
+        <button class="btn btn-secondary btn-sm" data-onclick="exportVendorCodes()" ${_vendorCodes.length ? '' : 'disabled'}>📥 ${t('vendorCodes.export')}</button>
+        <button class="btn btn-outline btn-sm" data-onclick="downloadVendorCodesTemplate()">📄 ${t('vendorCodes.template')}</button>
+      </div>
+    </div>
+    ${_vendorCodes.length === 0 ? `<p class="text-muted" style="padding:16px;">${t('vendorCodes.noCodes')}</p>` : `
+    <div style="padding:12px 16px 0">
+      <input type="text" id="vendorCodeSearch" placeholder="${escapeAttr(t('vendorCodes.search'))}" data-oninput="filterVendorCodes(this.value)" style="max-width:360px">
+    </div>
+    <div class="table-wrap">
+    <table>
+      <thead><tr>
+        <th>${t('vendorCodes.colCode')}</th>
+        <th>${t('vendorCodes.colLabel')}</th>
+        <th>${t('vendorCodes.colDetails')}</th>
+        <th>${t('common.actions')}</th>
+      </tr></thead>
+      <tbody id="vendorCodesBody">${vendorCodeRowsHtml(_vendorCodes)}</tbody>
+    </table>
+    </div>`}`;
+}
+
+function vendorCodeRowsHtml(rows) {
+  return rows.map(c => `
+    <tr>
+      <td class="td-mono">${escapeHtml(c.code)}</td>
+      <td>${escapeHtml(c.label)}</td>
+      <td class="td-meta">${c.details ? escapeHtml(c.details) : '-'}</td>
+      <td style="white-space:nowrap">
+        <button class="btn btn-secondary btn-sm" data-onclick="openVendorCodeModal(${Number(c.id) || 0})">${t('common.edit')}</button>
+        <button class="btn btn-danger btn-sm" data-onclick="withBtn(this, () => deleteVendorCode(${Number(c.id) || 0}))">${t('common.delete')}</button>
+      </td>
+    </tr>`).join('');
+}
+
+function filterVendorCodes(query) {
+  const q = String(query || '').trim().toLowerCase();
+  const rows = q
+    ? _vendorCodes.filter(c => [c.code, c.label, c.details].some(v => v && v.toLowerCase().includes(q)))
+    : _vendorCodes;
+  const body = document.getElementById('vendorCodesBody');
+  if (body) body.innerHTML = vendorCodeRowsHtml(rows);
+}
+
+function exportVendorCodes() {
+  if (!_vendorCoupleSel) return;
+  const { vendor, model } = _vendorCoupleSel;
+  window.location.href = `/api/vendor-error-codes/export.csv?vendor=${encodeURIComponent(vendor)}&model=${encodeURIComponent(model)}`;
+}
+
+function downloadVendorCodesTemplate() {
+  window.location.href = '/api/vendor-error-codes/template.csv';
+}
+
+// « Autre fabricant / modèle » : couple saisi à la main (borne pas encore connectée…)
+function openVendorCoupleModal() {
+  const vendors = [...new Set(_vendorCouples.map(c => c.vendor))];
+  openModal(`
+    <h3>${t('vendorCodes.coupleTitle')}</h3>
+    <p class="text-muted">${t('vendorCodes.coupleHint')}</p>
+    <div class="form-group">
+      <label for="vendorCoupleVendor">${t('vendorCodes.vendor')}</label>
+      <input type="text" id="vendorCoupleVendor" maxlength="50" list="vendorCoupleVendors" required>
+      <datalist id="vendorCoupleVendors">${vendors.map(v => `<option value="${escapeAttr(v)}">`).join('')}</datalist>
+    </div>
+    <div class="form-group">
+      <label for="vendorCoupleModel">${t('vendorCodes.model')}</label>
+      <input type="text" id="vendorCoupleModel" maxlength="50" placeholder="${escapeAttr(t('vendorCodes.allModels'))}">
+      <small class="text-muted">${t('vendorCodes.modelHint')}</small>
+    </div>
+    <div class="modal-actions">
+      <button class="btn btn-secondary" data-onclick="closeModal()">${t('common.cancel')}</button>
+      <button class="btn btn-primary" data-onclick="confirmVendorCouple()">${t('common.confirm')}</button>
+    </div>`);
+}
+
+function confirmVendorCouple() {
+  const vendor = document.getElementById('vendorCoupleVendor').value.trim();
+  const model = document.getElementById('vendorCoupleModel').value.trim();
+  if (!vendor) return toast(t('apiErrors.VALIDATION_VENDOR'), 'error');
+  const known = _vendorCouples.find(c => sameCouple(c, vendor, model));
+  _vendorCoupleSel = known ? { vendor: known.vendor, model: known.model } : { vendor, model };
+  closeModal();
+  renderAdminTabVendorCodes();
+}
+
+// Saisie d'un code : ajout (couple sélectionné, ou borne d'une alerte) ou modification (id)
+function openVendorCodeModal(id = null, preset = null) {
+  const existing = id ? _vendorCodes.find(c => c.id === id) : null;
+  if (id && !existing) return;
+  const base = existing || preset || { ..._vendorCoupleSel, code: '', label: '', details: '' };
+  if (!base?.vendor) return;
+  _vendorCodeModalCtx = { id, vendor: base.vendor, model: base.model || '' };
+  // Ajout pour un modèle précis : on peut aussi l'enregistrer pour tous les modèles du fabricant
+  const modelField = existing || !base.model
+    ? `<p><strong>${t('vendorCodes.model')} :</strong> ${escapeHtml(base.model || t('vendorCodes.allModels'))}</p>`
+    : `<div class="form-group">
+        <label for="vendorCodeModel">${t('vendorCodes.model')}</label>
+        <select id="vendorCodeModel">
+          <option value="model">${escapeHtml(base.model)}</option>
+          <option value="all">${t('vendorCodes.allModels')}</option>
+        </select>
+      </div>`;
+  openModal(`
+    <h3>${existing ? t('vendorCodes.editTitle', { code: escapeHtml(existing.code) }) : t('vendorCodes.addTitle')}</h3>
+    <p><strong>${t('vendorCodes.vendor')} :</strong> ${escapeHtml(base.vendor)}</p>
+    ${modelField}
+    <div class="form-group">
+      <label for="vendorCodeCode">${t('vendorCodes.colCode')}</label>
+      <input type="text" id="vendorCodeCode" maxlength="50" value="${escapeAttr(base.code || '')}" required>
+    </div>
+    <div class="form-group">
+      <label for="vendorCodeLabel">${t('vendorCodes.colLabel')}</label>
+      <input type="text" id="vendorCodeLabel" maxlength="500" value="${escapeAttr(base.label || '')}" required>
+    </div>
+    <div class="form-group">
+      <label for="vendorCodeDetails">${t('vendorCodes.colDetails')}</label>
+      <textarea id="vendorCodeDetails" maxlength="2000" rows="3">${escapeHtml(base.details || '')}</textarea>
+      <small class="text-muted">${t('vendorCodes.detailsHint')}</small>
+    </div>
+    <div class="modal-actions">
+      <button class="btn btn-secondary" data-onclick="closeModal()">${t('common.cancel')}</button>
+      <button class="btn btn-primary" data-onclick="withBtn(this, saveVendorCode)">${t('common.save')}</button>
+    </div>`);
+}
+
+function openVendorCodeModalFromAlert(vendor, model, code) {
+  openVendorCodeModal(null, { vendor, model, code, label: '', details: '' });
+}
+
+async function saveVendorCode() {
+  const ctx = _vendorCodeModalCtx;
+  if (!ctx) return;
+  const body = {
+    code: document.getElementById('vendorCodeCode').value.trim(),
+    label: document.getElementById('vendorCodeLabel').value.trim(),
+    details: document.getElementById('vendorCodeDetails').value.trim() || null,
+  };
+  if (!body.code) return toast(t('apiErrors.VALIDATION_VENDOR_CODE'), 'error');
+  if (!body.label) return toast(t('apiErrors.VALIDATION_VENDOR_CODE_LABEL'), 'error');
+  if (ctx.id) {
+    await api('PUT', `/vendor-error-codes/${ctx.id}`, body);
+  } else {
+    const allModels = document.getElementById('vendorCodeModel')?.value === 'all';
+    await api('POST', '/vendor-error-codes', { ...body, vendor: ctx.vendor, model: allModels ? '' : ctx.model });
+  }
+  closeModal();
+  toast(t('vendorCodes.saved'), 'success');
+  if (currentPage === 'errorevents') renderErrorEvents(true);
+  else if (currentPage === 'admin' && currentAdminTab === 'vendorcodes') renderAdminTabVendorCodes();
+}
+
+async function deleteVendorCode(id) {
+  const code = _vendorCodes.find(c => c.id === id);
+  if (!code) return;
+  if (!await confirmDialog(t('vendorCodes.deleteConfirm', { code: code.code }), { danger: true })) return;
+  await api('DELETE', `/vendor-error-codes/${id}`);
+  toast(t('vendorCodes.deleted'), 'success');
+  renderAdminTabVendorCodes();
+}
+
+function openVendorImportModal() {
+  if (!_vendorCoupleSel) return;
+  const { vendor, model } = _vendorCoupleSel;
+  openModal(`
+    <h3>${t('vendorCodes.importTitle', { couple: escapeHtml(vendorCoupleLabel(vendor, model)) })}</h3>
+    <p class="text-muted">${t('vendorCodes.importFormat')}</p>
+    <p><a href="#" data-onclick="downloadVendorCodesTemplate()">📄 ${t('vendorCodes.template')}</a></p>
+    <div class="form-group">
+      <label for="vendorImportFile">${t('vendorCodes.importFile')}</label>
+      <input type="file" id="vendorImportFile" accept=".csv,text/csv">
+    </div>
+    <div class="form-group">
+      <label style="font-weight:normal;display:flex;gap:6px;align-items:center"><input type="radio" name="vendorImportMode" value="merge" checked> ${t('vendorCodes.importModeMerge')}</label>
+      <label style="font-weight:normal;display:flex;gap:6px;align-items:center"><input type="radio" name="vendorImportMode" value="replace"> ${t('vendorCodes.importModeReplace')}</label>
+    </div>
+    <div id="vendorImportReport"></div>
+    <div class="modal-actions">
+      <button class="btn btn-secondary" data-onclick="closeModal()">${t('common.close')}</button>
+      <button class="btn btn-primary" id="vendorImportRun" data-onclick="withBtn(this, runVendorImport)">${t('vendorCodes.importRun')}</button>
+    </div>`);
+}
+
+async function runVendorImport() {
+  const file = document.getElementById('vendorImportFile')?.files?.[0];
+  if (!file) return toast(t('vendorCodes.importFileRequired'), 'error');
+  const mode = document.querySelector('input[name="vendorImportMode"]:checked')?.value || 'merge';
+  const { vendor, model } = _vendorCoupleSel;
+  const reportEl = document.getElementById('vendorImportReport');
+  let result;
+  try {
+    result = await api('POST', `/vendor-error-codes/import?vendor=${encodeURIComponent(vendor)}&model=${encodeURIComponent(model)}&mode=${mode}`, file);
+  } catch (err) {
+    reportEl.innerHTML = `<div class="alert alert-danger">${escapeHtml(err.message)}</div>`;
+    return;
+  }
+  const issues = [
+    ...result.rejected.map(r => `<li>${t('vendorCodes.line', { line: r.line })} : ${t(`vendorCodes.reason_${r.reason}`)}${r.code ? ` (${escapeHtml(r.code)})` : ''}</li>`),
+    ...result.warnings.map(w => `<li>${w.line ? `${t('vendorCodes.line', { line: w.line })} : ` : ''}${t(`vendorCodes.warn_${w.reason}`, { code: escapeHtml(w.code || '') })}</li>`),
+  ];
+  reportEl.innerHTML = `
+    <div class="alert ${result.rejected.length ? 'alert-warning' : 'alert-success'}" id="vendorImportResult">
+      <div>${t('vendorCodes.importDone', { added: result.added, updated: result.updated })}</div>
+      ${result.deleted ? `<div>${t('vendorCodes.importDeleted', { count: result.deleted })}</div>` : ''}
+      ${result.rejected.length ? `<div>${t('vendorCodes.importRejected', { count: result.rejected.length })}</div>` : ''}
+      ${issues.length ? `<ul style="margin:6px 0 0 18px;max-height:180px;overflow:auto">${issues.join('')}</ul>` : ''}
+    </div>`;
+  const runBtn = document.getElementById('vendorImportRun');
+  if (runBtn) runBtn.remove();
+  // Rafraîchit l'onglet derrière la fenêtre (nombre de codes, tableau) sans la fermer
+  await refreshVendorCodes();
+  const sel = _vendorCoupleSel;
+  const idx = _vendorCouples.findIndex(c => sameCouple(c, sel.vendor, sel.model));
+  const option = document.getElementById('vendorCoupleSelect')?.options[idx];
+  if (idx >= 0) _vendorCouples[idx].codes = _vendorCodes.length;
+  if (option) option.textContent = `${vendorCoupleLabel(sel.vendor, sel.model)} (${t('vendorCodes.codeCount', { count: _vendorCodes.length })})`;
+}
 
 async function renderAdminTabCompare() {
   const contentEl = document.getElementById('adminTabContent');

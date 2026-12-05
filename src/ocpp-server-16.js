@@ -693,6 +693,8 @@ function register16Handlers(client, loggedHandle) {
                 status: safeStatus,
                 error_code: safeErrorCode,
                 vendor_error_code: safeVendorErrorCode || null,
+                vendor_error_label:
+                  db.lookupVendorErrorCode(cp.vendor, cp.model, safeVendorErrorCode)?.label ?? null,
                 info: safeInfo || null,
                 cp_name: updatedCp ? updatedCp.cpname : null,
                 cn_name:

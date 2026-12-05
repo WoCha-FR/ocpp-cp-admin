@@ -30,6 +30,13 @@ const { checkCommandAllowed } = require('./ocppCommandPolicy');
 const { startBlockReason } = require('./chargepointPolicy');
 const { canAccessIdTag, idTagWriteError, canOwnGlobalTag } = require('./idTagPolicy');
 const { createBackupArchive } = require('./backupArchive');
+const {
+  parseErrorCodesCsv,
+  buildErrorCodesCsv,
+  CsvImportError,
+  TEMPLATE_ROWS: CSV_TEMPLATE_ROWS,
+  MAX_BYTES: CSV_MAX_BYTES,
+} = require('./csvImport');
 const { getWssRootCaBundle } = require('./wssRootCa');
 const schema = require('./validationSchema');
 const notifications = require('./notifications');
@@ -1029,6 +1036,10 @@ router.get(
     }
     cp.connectors = db.getConnectorsByChargepoint(cp.id);
     cp.evses = db.getEvsesByChargepoint(cp.id);
+    // Signification du code fournisseur de la borne (dictionnaire fabricant + modèle)
+    const vendorCode = db.lookupVendorErrorCode(cp.vendor, cp.model, cp.vendor_error_code);
+    cp.vendor_code_label = vendorCode?.label ?? null;
+    cp.vendor_code_details = vendorCode?.details ?? null;
     cp.online = getConnectedClients().has(cp.identity);
     cp.hasClientCert = certAuthority.hasClientCert(cp.identity);
     cp.clientCertExpiresAt = cp.hasClientCert
@@ -3667,6 +3678,145 @@ router.put('/configeditor', requireRole('admin'), (req, res) => {
     process.exit(0);
   }, 300);
 });
+
+// ══════════════════════════════════════
+//  CODES D'ERREUR FOURNISSEUR (dictionnaire, admin)
+// ══════════════════════════════════════
+// Clé fabricant + modèle (model '' = tous les modèles). Saisie manuelle ou import CSV
+// `code;label;details` (cf. src/csvImport.js).
+
+function sendCsv(res, filename, content) {
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+  res.send(content);
+}
+
+const isUniqueViolation = (e) => e?.code === 'SQLITE_CONSTRAINT_UNIQUE';
+
+router.get('/vendor-error-codes/models', requireRole('admin'), (req, res) => {
+  res.json(db.getVendorErrorCodeModels());
+});
+
+router.get('/vendor-error-codes/template.csv', requireRole('admin'), (req, res) => {
+  sendCsv(res, 'error-codes-template.csv', buildErrorCodesCsv(CSV_TEMPLATE_ROWS));
+});
+
+router.get(
+  '/vendor-error-codes/export.csv',
+  requireRole('admin'),
+  ...validateSchema(schema.VendorErrorCodesQuery),
+  (req, res) => {
+    const { vendor, model = '' } = matchedData(req, { locations: ['query'] });
+    const slug = (v) => v.replace(/[^A-Za-z0-9_-]+/g, '_');
+    const filename = `error-codes-${slug(vendor)}-${model ? slug(model) : 'all'}.csv`;
+    sendCsv(res, filename, buildErrorCodesCsv(db.getVendorErrorCodes(vendor, model)));
+  }
+);
+
+router.get(
+  '/vendor-error-codes',
+  requireRole('admin'),
+  ...validateSchema(schema.VendorErrorCodesQuery),
+  (req, res) => {
+    const { vendor, model = '' } = matchedData(req, { locations: ['query'] });
+    res.json(db.getVendorErrorCodes(vendor, model));
+  }
+);
+
+router.post(
+  '/vendor-error-codes',
+  requireRole('admin'),
+  ...validateSchema(schema.VendorErrorCode),
+  (req, res) => {
+    const data = matchedData(req, { locations: ['body'] });
+    try {
+      const created = db.createVendorErrorCode({ ...data, model: data.model ?? '' });
+      logger.info(
+        `Vendor error code ${created.code} (${created.vendor}/${created.model || '*'}) added by ${req.user.useremail}`
+      );
+      res.status(201).json(created);
+    } catch (e) {
+      if (isUniqueViolation(e)) return res.status(409).json({ error: 'ERR_VENDOR_CODE_EXISTS' });
+      errorResponse(res, 400, e.message);
+    }
+  }
+);
+
+router.put(
+  '/vendor-error-codes/:id',
+  requireRole('admin'),
+  ...validateSchema(schema.IdParam, schema.VendorErrorCodeFields),
+  (req, res) => {
+    const id = Number(req.params.id);
+    if (!db.getVendorErrorCodeById(id)) {
+      return res.status(404).json({ error: 'ERR_VENDOR_CODE_NOT_FOUND' });
+    }
+    try {
+      const updated = db.updateVendorErrorCode(id, matchedData(req, { locations: ['body'] }));
+      logger.info(
+        `Vendor error code ${updated.code} (${updated.vendor}/${updated.model || '*'}) updated by ${req.user.useremail}`
+      );
+      res.json(updated);
+    } catch (e) {
+      if (isUniqueViolation(e)) return res.status(409).json({ error: 'ERR_VENDOR_CODE_EXISTS' });
+      errorResponse(res, 400, e.message);
+    }
+  }
+);
+
+router.delete(
+  '/vendor-error-codes/:id',
+  requireRole('admin'),
+  ...validateSchema(schema.IdParam),
+  (req, res) => {
+    const existing = db.getVendorErrorCodeById(Number(req.params.id));
+    if (!existing) return res.status(404).json({ error: 'ERR_VENDOR_CODE_NOT_FOUND' });
+    db.deleteVendorErrorCode(existing.id);
+    logger.info(
+      `Vendor error code ${existing.code} (${existing.vendor}/${existing.model || '*'}) deleted by ${req.user.useremail}`
+    );
+    res.json({ ok: true });
+  }
+);
+
+// Import : le fichier est envoyé tel quel (corps brut, 1 Mo max) ; fabricant, modèle et mode
+// (merge = ajout + mise à jour, replace = remplace tous les codes du couple) en paramètres
+const rawCsvBody = (req, res, next) =>
+  express.raw({ type: () => true, limit: CSV_MAX_BYTES })(req, res, (err) => {
+    if (err?.type === 'entity.too.large') {
+      return res.status(413).json({ error: 'ERR_CSV_TOO_LARGE' });
+    }
+    next(err);
+  });
+
+router.post(
+  '/vendor-error-codes/import',
+  requireRole('admin'),
+  rawCsvBody,
+  ...validateSchema(schema.VendorErrorCodesImportQuery),
+  (req, res) => {
+    const { vendor, model = '', mode = 'merge' } = matchedData(req, { locations: ['query'] });
+    let parsed;
+    try {
+      parsed = parseErrorCodesCsv(Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0));
+    } catch (e) {
+      if (e instanceof CsvImportError) return res.status(400).json({ error: e.code });
+      throw e;
+    }
+    const result = db.importVendorErrorCodes(vendor, model, parsed.rows, mode);
+    logger.info(
+      `Vendor error codes imported (${vendor}/${model || '*'}, ${mode}) by ${req.user.useremail}: ` +
+        `${result.added} added, ${result.updated} updated, ${result.deleted} removed, ${parsed.rejected.length} rejected`
+    );
+    res.json({
+      ...result,
+      total: parsed.rows.length,
+      rejected: parsed.rejected,
+      warnings: parsed.warnings,
+      encoding: parsed.encoding,
+    });
+  }
+);
 
 // ══════════════════════════════════════
 //  ADMIN — SYSTÈME

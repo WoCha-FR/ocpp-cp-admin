@@ -768,6 +768,72 @@ const ErrorEventsQuery = {
   },
 };
 
+// ── Dictionnaire des codes d'erreur fournisseur ──
+// Fabricant / modèle tels que reçus dans le BootNotification (CiString20 en 1.6, 50 en 2.0.1) ;
+// modèle vide = tous les modèles du fabricant
+const vendorField = (location) => ({
+  in: [location],
+  isString: true,
+  trim: true,
+  isLength: { options: { min: 1, max: 50 } },
+  errorMessage: 'VALIDATION_VENDOR',
+});
+const modelField = (location) => ({
+  in: [location],
+  optional: true,
+  isString: true,
+  trim: true,
+  isLength: { options: { max: 50 } },
+  errorMessage: 'VALIDATION_MODEL',
+});
+
+const VendorErrorCodesQuery = {
+  vendor: vendorField('query'),
+  model: modelField('query'),
+};
+
+const VendorErrorCodesImportQuery = {
+  vendor: vendorField('query'),
+  model: modelField('query'),
+  mode: {
+    in: ['query'],
+    optional: true,
+    isIn: { options: [['merge', 'replace']] },
+    errorMessage: 'VALIDATION_IMPORT_MODE',
+  },
+};
+
+const VendorErrorCodeFields = {
+  code: {
+    in: ['body'],
+    isString: true,
+    trim: true,
+    isLength: { options: { min: 1, max: 50 } },
+    errorMessage: 'VALIDATION_VENDOR_CODE',
+  },
+  label: {
+    in: ['body'],
+    isString: true,
+    trim: true,
+    isLength: { options: { min: 1, max: 500 } },
+    errorMessage: 'VALIDATION_VENDOR_CODE_LABEL',
+  },
+  details: {
+    in: ['body'],
+    optional: { options: { values: 'null' } },
+    isString: true,
+    trim: true,
+    isLength: { options: { max: 2000 } },
+    errorMessage: 'VALIDATION_VENDOR_CODE_DETAILS',
+  },
+};
+
+const VendorErrorCode = {
+  vendor: vendorField('body'),
+  model: modelField('body'),
+  ...VendorErrorCodeFields,
+};
+
 const OcppCommand = {
   method: {
     in: ['body'],
@@ -1234,6 +1300,10 @@ module.exports = {
   OcppMessagesQuery,
   IdTagEventsQuery,
   ErrorEventsQuery,
+  VendorErrorCodesQuery,
+  VendorErrorCodesImportQuery,
+  VendorErrorCode,
+  VendorErrorCodeFields,
   OcppCommand,
   ChargepointConfigUpdate,
   InitConfig,

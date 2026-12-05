@@ -73,6 +73,19 @@ describe('notificationTemplates — format', () => {
     expect(result.corps).toContain('notifications.connector_error.vendor_error_code');
   });
 
+  it('connector_error ajoute la signification du code fournisseur quand elle est connue', () => {
+    const withLabel = format('connector_error', {
+      cp_name: 'Station A',
+      status: 'Faulted',
+      error_code: 'OtherError',
+      vendor_error_code: '00C313',
+      vendor_error_label: 'Stop charging at CurrentDemand',
+    }, 'en');
+    expect(withLabel.corps).toContain('notifications.connector_error.vendor_error_label');
+    const without = format('connector_error', { cp_name: 'Station A', error_code: 'X' }, 'en');
+    expect(without.corps).not.toContain('vendor_error_label');
+  });
+
   it('connector_warning : titre et corps propres, détails partagés, statut omis si null', () => {
     const result = format('connector_warning', {
       cp_name: 'Station A',

@@ -408,6 +408,18 @@ CREATE TABLE IF NOT EXISTS error_events (
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- Dictionnaire des codes d'erreur fournisseur : clé fabricant + modèle ('' = tous les modèles)
+CREATE TABLE IF NOT EXISTS vendor_error_codes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  vendor TEXT NOT NULL COLLATE NOCASE,
+  model TEXT NOT NULL DEFAULT '' COLLATE NOCASE,
+  code TEXT NOT NULL COLLATE NOCASE,
+  label TEXT NOT NULL,
+  details TEXT,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (vendor, model, code)
+);
+
 CREATE UNIQUE INDEX IF NOT EXISTS idx_connectors_unique ON connectors(chargepoint_id, COALESCE(evse_id, 0), connector_id);
 CREATE INDEX IF NOT EXISTS idx_user_token ON users_password_resets(token);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_id_tag_site ON id_tags(id_tag, COALESCE(site_id, 0));

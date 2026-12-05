@@ -32,6 +32,7 @@ OCPP CP Admin permet de superviser et piloter une infrastructure de recharge pou
 - [Démarrage](#démarrage)
 - [Tarification de l'énergie](#tarification-de-lénergie)
 - [Badges professionnels / personnels et exports de remboursement](#badges-professionnels--personnels-et-exports-de-remboursement)
+- [Codes d'erreur fournisseur](#codes-derreur-fournisseur)
 - [Cycle de vie des données](#cycle-de-vie-des-données)
   - [Principes](#principes)
   - [Règles par élément](#règles-par-élément)
@@ -92,6 +93,7 @@ OCPP CP Admin permet de superviser et piloter une infrastructure de recharge pou
 ### Historique des événements d'erreur
 - Journal persistant des erreurs matérielles/réseau : fautes `StatusNotification`, déconnexions (après la période de grâce), timeouts heartbeat
 - Les erreurs connecteur sont classées selon le statut reçu avec le code d'erreur : **Panne borne** (`Faulted` sur le connecteur 0), **Panne connecteur** (`Faulted`) ou **Avertissement** (code d'erreur sans `Faulted`, par exemple `HighTemperature` pendant une charge qui continue ; en OCPP 2.0.1, `Problem` sans statut `Faulted`). La colonne *Statut* affiche le statut OCPP au moment de l'alerte
+- Signification des codes fournisseur (`vendorErrorCode` 1.6, `techCode` 2.0.1) affichée sous le code, selon le fabricant et le modèle de la borne — voir [Codes d'erreur fournisseur](#codes-derreur-fournisseur)
 - Vue globale filtrable par borne, type d'événement, version OCPP et plage de dates
 - Accessible aux managers et administrateurs
 - Mise à jour temps réel via WebSocket
@@ -150,6 +152,7 @@ OCPP CP Admin permet de superviser et piloter une infrastructure de recharge pou
 - Rétention automatique quotidienne (durées configurables, aperçu de ce qui serait effacé) — voir [Rétention automatique](#rétention-automatique)
 - Console OCPP brute : envoi de n'importe quelle commande avec des paramètres JSON libres à une borne connectée, avec un historique en session
 - Comparaison des paramètres OCPP entre bornes de même version OCPP, avec mise en évidence des écarts et des valeurs forcées (overrides)
+- Dictionnaire des codes d'erreur fournisseur par fabricant et modèle : saisie, import / export CSV — voir [Codes d'erreur fournisseur](#codes-derreur-fournisseur)
 - Réservée aux administrateurs
 
 ---
@@ -1014,6 +1017,43 @@ Exemple : une entreprise avec un siège et des bornes chez trois salariés, ajou
 
 ---
 
+## Codes d'erreur fournisseur
+
+Les bornes accompagnent souvent une erreur d'un **code propre au fabricant** (`vendorErrorCode` en OCPP 1.6, `techCode` du `NotifyEvent` en OCPP 2.0.1), par exemple `00C313`. Le dictionnaire des codes fournisseur donne leur signification : la page **Alertes**, la fiche de la borne et les notifications de panne / d'avertissement affichent alors le libellé à côté du code, sans passer par la documentation du fabricant.
+
+### Fabricant et modèle
+
+- Les codes sont rangés par **fabricant + modèle**, tels que la borne les envoie dans son `BootNotification` (visibles sur sa fiche), car la table des codes change d'un modèle à l'autre chez un même fabricant. Fabricant, modèle et code sont comparés sans tenir compte de la casse.
+- Une liste **« Tous les modèles »** d'un fabricant sert quand le modèle exact de la borne n'a pas le code. Le modèle exact est toujours prioritaire.
+- Les codes sont conservés en texte et en majuscules : les zéros de tête restent (`004001`).
+
+### Gérer le dictionnaire
+
+Page **Administration système** > onglet **Codes fournisseur** (administrateurs) :
+- Choisir le couple fabricant / modèle : ceux des bornes connues sont proposés, avec les bornes concernées ; **Autre fabricant / modèle** permet d'en saisir un avant qu'une borne de ce modèle soit connectée.
+- **Ajouter / Modifier / Supprimer** un code à la main (code, libellé, détails facultatifs), ou **Ajouter ce code** directement depuis une alerte dont le code est inconnu.
+- **Importer un CSV** pour le couple sélectionné : **Fusionner** (ajoute les nouveaux codes, met à jour les existants) ou **Remplacer** (supprime d'abord tous les codes du couple). Un compte-rendu indique les codes ajoutés et mis à jour, et les lignes rejetées avec leur numéro et la raison.
+- **Exporter en CSV** (même format, réimportable) et **Télécharger le fichier type**.
+
+### Format du fichier CSV
+
+```csv
+code;label;details
+00C313;Stop charging at CurrentDemand;
+004005;Temperature of air inlet or input contactor is higher than workable range;Vérifier les filtres à air
+```
+
+- Première ligne : en-tête avec les colonnes **`code`** et **`label`** (obligatoires) et **`details`** (facultative), dans n'importe quel ordre, sans tenir compte de la casse ni des espaces. Les autres colonnes sont ignorées. Sans `code` ou `label`, le fichier est refusé.
+- Séparateur `;` ou `,` (détecté automatiquement), guillemets CSV acceptés. Les lignes vides et les colonnes vides ajoutées par Excel (`;;;;`) sont ignorées.
+- Une ligne sans code ou sans libellé est rejetée. Si un code apparaît deux fois, la dernière ligne l'emporte (avertissement dans le compte-rendu).
+- Encodage UTF-8 conseillé (depuis Excel : *Enregistrer sous > CSV UTF-8*). Un fichier Windows-1252 (« CSV » simple d'Excel) est relu avec un avertissement.
+- 1 Mo et 5 000 lignes au maximum.
+- Fichier d'un fabricant avec d'autres noms de colonnes (par exemple `Alarm code;Description`) : renommer l'en-tête en `code;label` avant l'import.
+
+Le dictionnaire est stocké dans la base (table `vendor_error_codes`) : il est inclus dans la sauvegarde.
+
+---
+
 ## Cycle de vie des données
 
 ### Principes
@@ -1103,7 +1143,7 @@ Accès complet à toutes les fonctionnalités :
 - Visualisation de toutes les transactions et messages OCPP
 - Export CSV global
 - Tarifs de l'énergie de tous les sites
-- Accès exclusif à la page Administration système (infos système/sauvegarde, nettoyage des données, console OCPP brute, comparaison des paramètres OCPP)
+- Accès exclusif à la page Administration système (infos système/sauvegarde, nettoyage des données, console OCPP brute, comparaison des paramètres OCPP, codes d'erreur fournisseur)
 - Peut également être utilisateur sur un ou plusieurs sites
 
 ### Manager (`manager`)
@@ -1136,7 +1176,9 @@ Accès limité à la recharge :
 
 | Méthode | Endpoint | Accès | Description |
 |---|---|---|---|
-| `GET` | `/api/error-events` | manager+ | Journal paginé des événements d'erreur. Paramètres : `chargepoint_id`, `event_type` (`status_error`\|`disconnect`\|`heartbeat_timeout`\|`security_event`\|`notify_event`), `ocpp_version` (`1.6`\|`2.0.1`), `from`, `to` (ISO 8601), `limit` (max 500), `offset` |
+| `GET` | `/api/error-events` | manager+ | Journal paginé des événements d'erreur. Paramètres : `chargepoint_id`, `event_type` (`status_error`\|`disconnect`\|`heartbeat_timeout`\|`security_event`\|`notify_event`), `level` (`blocking`\|`warning`), `ocpp_version` (`1.6`\|`2.0.1`), `from`, `to` (ISO 8601), `limit` (max 500), `offset`. Chaque événement porte `level` (`blocking_cp`\|`blocking`\|`warning` pour une erreur connecteur) et `vendor_code`, `vendor_code_label`, `vendor_code_details` (code fournisseur et sa signification) |
+| `GET` | `/api/vendor-error-codes?vendor=&model=` | admin | Codes du dictionnaire pour un fabricant + modèle (`model` vide = tous les modèles). `GET /api/vendor-error-codes/models` : couples fabricant / modèle (bornes et dictionnaire). `POST /api/vendor-error-codes`, `PUT` / `DELETE /api/vendor-error-codes/:id` : saisie (`409 ERR_VENDOR_CODE_EXISTS` si le code existe déjà) |
+| `POST` | `/api/vendor-error-codes/import?vendor=&model=&mode=` | admin | Import CSV (corps brut, 1 Mo max.), `mode` `merge` (défaut) ou `replace`. Renvoie `added`, `updated`, `deleted`, `rejected[]` (`line`, `reason`), `warnings[]`. `GET /api/vendor-error-codes/template.csv` : fichier type ; `GET /api/vendor-error-codes/export.csv?vendor=&model=` : export |
 | `GET` | `/api/transactions`, `/api/transactions/csv`, `/api/user/transactions`, `/api/user/transactions/stats`, `/api/user/transactions/csv` | manager+ / utilisateur | Acceptent un filtre `category` (`pro`\|`perso`) sur le badge utilisé pour la session, et un filtre `status` (`Active`\|`Completed`\|`Rejected`). Les sessions refusées (`Rejected`) ne sont renvoyées que si elles sont explicitement filtrées |
 | `GET` | `/api/sites/:siteId/tariff` | manager du site / admin | Tarif d'un site : `currency`, `timezone` et `grids[]` (la première « depuis l'origine » avec `valid_from: null`, puis les grilles datées) ; chaque grille a `default_price_per_kwh` et `periods[]` (`label`, `days` en jours ISO `1`–`7`, `start_time`, `end_time`, `price_per_kwh`). `default_price_per_kwh` / `periods` à la racine = grille « depuis l'origine » |
 | `PUT` | `/api/sites/:siteId/tariff` | manager du site / admin | Remplace atomiquement le tarif (`grids[]` ; sans `grids`, seule la grille « depuis l'origine » est remplacée). `dry_run: true` renvoie l'aperçu des sessions clôturées dont le coût changerait ; sans `confirm: true`, un tel changement est refusé (`409 ERR_TARIFF_RECALC_CONFIRM_REQUIRED` avec l'aperçu). `400` avec des codes `ERR_TARIFF_*` si invalide. `409 ERR_SITE_ARCHIVED` sur un site archivé |
@@ -1365,7 +1407,7 @@ L'application propose un système d'alertes piloté par les événements.
 | **Borne morte (timeout heartbeat)** | Déconnexion forcée côté serveur d'une borne qui ne répond plus |
 | Connecteur disponible / indisponible | Changement de statut d'un connecteur |
 | Connecteur en panne | Un connecteur (ou la borne, connecteur 0) passe en `Faulted` : panne bloquante |
-| Avertissement connecteur | Un connecteur signale un code d'erreur sans passer en `Faulted` (ex. `HighTemperature` pendant une charge qui continue) ; en OCPP 2.0.1, `Problem` sans `Faulted` dans les 5 secondes. Si le `Faulted` arrive après l'avertissement, une notification de panne est envoyée en plus |
+| Avertissement connecteur | Un connecteur signale un code d'erreur sans passer en `Faulted` (ex. `HighTemperature` pendant une charge qui continue) ; en OCPP 2.0.1, `Problem` sans `Faulted` dans les 5 secondes. Si le `Faulted` arrive après l'avertissement, une notification de panne est envoyée en plus. Ces deux notifications donnent le code fournisseur et sa signification quand elle est dans le [dictionnaire](#codes-derreur-fournisseur) |
 | Rejets d'autorisation répétés | Seuil de rejets atteint pour un badge |
 | Transaction démarrée / terminée | Activité de charge sur un site |
 
@@ -1595,6 +1637,7 @@ backup:
 | `charging_profiles` | Profils de charge appliqués sur les bornes |
 | `reservations` | Réservations de connecteurs actives et historiques |
 | `error_events` | Journal persistant des erreurs matérielles/réseau (fautes StatusNotification, déconnexions, timeouts heartbeat, événements de sécurité, événements d'alerte du device model) |
+| `vendor_error_codes` | Dictionnaire des codes d'erreur fournisseur : fabricant, modèle (`''` = tous les modèles), code, libellé, détails |
 | `notification_preferences` / `push_subscriptions` / `notification_log` | Préférences de notification par utilisateur et canal, abonnements Web Push, notifications envoyées |
 
 ---

@@ -42,6 +42,7 @@ const mockDb = {
   correctServerClosedTransaction: jest.fn(),
   stopRejectedTransaction: jest.fn(),
   insertErrorEvent: jest.fn(),
+  lookupVendorErrorCode: jest.fn(() => null),
 };
 
 jest.mock('../../src/database', () => mockDb);
@@ -1318,6 +1319,22 @@ describe('ocpp-server-16 — StatusNotification', () => {
     const types = mockNotifications.emit.mock.calls.map(([type]) => type);
     expect(types).toContain('connector_warning');
     expect(types).not.toContain('connector_error');
+  });
+
+  it('code fournisseur connu du dictionnaire → signification dans la notification', () => {
+    mockDb.lookupVendorErrorCode.mockReturnValueOnce({ code: '00C313', label: 'Stop charging at CurrentDemand' });
+    client._handlers['StatusNotification']({
+      connectorId: 1,
+      status: 'Faulted',
+      errorCode: 'OtherError',
+      vendorErrorCode: '00C313',
+    });
+    expect(mockDb.lookupVendorErrorCode).toHaveBeenCalledWith(undefined, undefined, '00C313');
+    expect(mockNotifications.emit).toHaveBeenCalledWith(
+      'connector_error',
+      expect.objectContaining({ vendor_error_label: 'Stop charging at CurrentDemand' }),
+      expect.any(Object)
+    );
   });
 
   it('anti-rebond distinct par niveau (clé préfixée par l\'événement)', () => {

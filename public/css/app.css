@@ -322,6 +322,11 @@
     .badge-blue { background: var(--badge-blue-bg); color: var(--badge-blue-text); }
     .badge-purple { background: var(--badge-purple-bg); color: var(--badge-purple-text); }
     .badge-orange { background: var(--badge-orange-bg); color: var(--badge-orange-text); }
+    /* Encadrés de message (erreur, avertissement, succès) */
+    .alert { padding: 10px 14px; border-radius: 8px; margin: 8px 0; font-size: 14px; }
+    .alert-danger { background: var(--badge-red-bg); color: var(--badge-red-text); }
+    .alert-warning { background: var(--badge-orange-bg); color: var(--badge-orange-text); }
+    .alert-success { background: var(--badge-green-bg); color: var(--badge-green-text); }
     .badge-gray { background: var(--gray-200); color: var(--gray-700); }
     .badge-xs { font-size: 9px; padding: 1px 5px; }
 
