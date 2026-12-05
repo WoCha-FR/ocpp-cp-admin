@@ -91,6 +91,7 @@ OCPP CP Admin permet de superviser et piloter une infrastructure de recharge pou
 
 ### Historique des événements d'erreur
 - Journal persistant des erreurs matérielles/réseau : fautes `StatusNotification`, déconnexions (après la période de grâce), timeouts heartbeat
+- Les erreurs connecteur sont classées selon le statut reçu avec le code d'erreur : **Panne borne** (`Faulted` sur le connecteur 0), **Panne connecteur** (`Faulted`) ou **Avertissement** (code d'erreur sans `Faulted`, par exemple `HighTemperature` pendant une charge qui continue ; en OCPP 2.0.1, `Problem` sans statut `Faulted`). La colonne *Statut* affiche le statut OCPP au moment de l'alerte
 - Vue globale filtrable par borne, type d'événement, version OCPP et plage de dates
 - Accessible aux managers et administrateurs
 - Mise à jour temps réel via WebSocket

@@ -723,6 +723,12 @@ const ErrorEventsQuery = {
     },
     errorMessage: 'VALIDATION_EVENT_TYPE',
   },
+  level: {
+    in: ['query'],
+    optional: true,
+    isIn: { options: [['blocking', 'warning']] },
+    errorMessage: 'VALIDATION_ERROR_LEVEL',
+  },
   ocpp_version: {
     in: ['query'],
     optional: true,

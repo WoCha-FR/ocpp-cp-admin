@@ -90,6 +90,7 @@ OCPP CP Admin enables monitoring and managing electric vehicle charging infrastr
 
 ### Error Event History
 - Persistent log of hardware/network errors: `StatusNotification` faults, disconnections (after grace period), heartbeat timeouts
+- Connector errors are classified from the status received with the error code: **Charge point fault** (`Faulted` on connector 0), **Connector fault** (`Faulted`) or **Warning** (error code without `Faulted`, e.g. `HighTemperature` during a charge that keeps going; in OCPP 2.0.1, `Problem` without a `Faulted` status). The *Status* column shows the OCPP status at the time of the alert
 - Global view filterable by charge point, event type, OCPP version, and date range
 - Accessible to managers and admins
 - Real-time updates via WebSocket

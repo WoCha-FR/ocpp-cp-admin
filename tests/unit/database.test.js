@@ -1570,6 +1570,35 @@ describe('database — Error Events', () => {
     expect(e.evse_id).toBe(2);
   });
 
+  it('filtre level : blocking = Faulted, warning = autre statut ou null', () => {
+    db.upsertChargepoint('EE-CP-LEVEL', { cpstatus: 'Available' });
+    const lvlCp = db.getChargepointByIdentity('EE-CP-LEVEL').id;
+    const faulted = db.insertErrorEvent(lvlCp, 'status_error', {
+      connector_id: 1,
+      status: 'Faulted',
+      error_code: 'OtherError',
+    });
+    const charging = db.insertErrorEvent(lvlCp, 'status_error', {
+      connector_id: 1,
+      status: 'Charging',
+      error_code: 'HighTemperature',
+    });
+    const noStatus = db.insertErrorEvent(lvlCp, 'status_error', {
+      ocpp_version: '2.0.1',
+      evse_id: 1,
+      error_code: 'X1',
+    });
+    db.insertErrorEvent(lvlCp, 'disconnect', {});
+
+    const ids = (level) =>
+      db
+        .getErrorEvents({ chargepoint_id: lvlCp, level })
+        .map((e) => e.id)
+        .sort((a, b) => a - b);
+    expect(ids('blocking')).toEqual([Number(faulted)]);
+    expect(ids('warning')).toEqual([Number(charging), Number(noStatus)]);
+  });
+
   it('insère un disconnect sans champs optionnels', () => {
     db.insertErrorEvent(cpId, 'disconnect', { ocpp_version: '1.6' });
     const events = db.getErrorEvents({ chargepoint_id: cpId, event_type: 'disconnect' });

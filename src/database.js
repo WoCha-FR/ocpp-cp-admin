@@ -3413,6 +3413,13 @@ function getErrorEvents(filters = {}) {
     query += ' AND ee.event_type = ?';
     params.push(filters.event_type);
   }
+  // Niveau d'une erreur connecteur (cf. src/errorEvents.js) : Faulted = panne, sinon avertissement
+  if (filters.level === 'blocking') {
+    query += " AND ee.event_type = 'status_error' AND ee.status = 'Faulted'";
+  } else if (filters.level === 'warning') {
+    query +=
+      " AND ee.event_type = 'status_error' AND (ee.status IS NULL OR ee.status <> 'Faulted')";
+  }
   if (filters.ocpp_version) {
     query += ' AND ee.ocpp_version = ?';
     params.push(filters.ocpp_version);

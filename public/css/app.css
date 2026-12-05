@@ -37,6 +37,7 @@
       --badge-yellow-bg: #fef3c7; --badge-yellow-text: #92400e;
       --badge-blue-bg: #dbeafe; --badge-blue-text: #1e40af;
       --badge-purple-bg: #ede9fe; --badge-purple-text: #5b21b6;
+      --badge-orange-bg: #ffedd5; --badge-orange-text: #9a3412;
       --warning-surface: #fffbeb;
       --info-surface: #eff6ff;
       --success-surface: #f0fdf4;
@@ -80,6 +81,7 @@
       --badge-yellow-bg: #4a3a20; --badge-yellow-text: #fde68a;
       --badge-blue-bg: #1e3550; --badge-blue-text: #bfdbfe;
       --badge-purple-bg: #2e1a4d; --badge-purple-text: #ddd6fe;
+      --badge-orange-bg: #4a2c18; --badge-orange-text: #fdba74;
       --warning-surface: #2d2510;
       --info-surface: #1a2a3b;
       --success-surface: #1a3a2a;
@@ -319,6 +321,7 @@
     .badge-yellow { background: var(--badge-yellow-bg); color: var(--badge-yellow-text); }
     .badge-blue { background: var(--badge-blue-bg); color: var(--badge-blue-text); }
     .badge-purple { background: var(--badge-purple-bg); color: var(--badge-purple-text); }
+    .badge-orange { background: var(--badge-orange-bg); color: var(--badge-orange-text); }
     .badge-gray { background: var(--gray-200); color: var(--gray-700); }
     .badge-xs { font-size: 9px; padding: 1px 5px; }
 

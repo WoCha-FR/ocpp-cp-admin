@@ -44,6 +44,7 @@ const {
 } = require('./config');
 const { trad, SUPPORTED_LANGUAGES, i18next } = require('./i18n');
 const tariff = require('./tariff');
+const { withErrorLevel } = require('./errorEvents');
 const { sessionEnergyEntries, withSessionBounds } = require('./txChartPoints');
 const {
   mapPurpose,
@@ -3041,6 +3042,7 @@ router.get(
     if (req.query.chargepoint_id) filters.chargepoint_id = Number(req.query.chargepoint_id);
     if (req.query.site_id) filters.site_id = Number(req.query.site_id);
     if (req.query.event_type) filters.event_type = req.query.event_type;
+    if (req.query.level) filters.level = req.query.level;
     if (req.query.ocpp_version) filters.ocpp_version = req.query.ocpp_version;
     if (req.query.from) filters.from = req.query.from;
     if (req.query.to) filters.to = req.query.to;
@@ -3052,7 +3054,7 @@ router.get(
     if (req.query.offset) filters.offset = Number(req.query.offset);
     const siteIds = getUserManagedSiteIds(req);
     if (siteIds !== null) filters.site_ids = siteIds;
-    res.json(db.getErrorEvents(filters));
+    res.json(db.getErrorEvents(filters).map(withErrorLevel));
   }
 );
 

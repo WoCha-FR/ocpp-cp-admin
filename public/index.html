@@ -5490,7 +5490,9 @@ async function renderErrorEvents(keepState = false) {
     const params = new URLSearchParams();
     if (errorEventsFilters.site_id) params.set('site_id', errorEventsFilters.site_id);
     if (errorEventsFilters.chargepoint_id) params.set('chargepoint_id', errorEventsFilters.chargepoint_id);
-    if (errorEventsFilters.event_type) params.set('event_type', errorEventsFilters.event_type);
+    // « Pannes » / « Avertissements » : erreurs connecteur filtrées par niveau (Faulted ou non)
+    if (['blocking', 'warning'].includes(errorEventsFilters.event_type)) params.set('level', errorEventsFilters.event_type);
+    else if (errorEventsFilters.event_type) params.set('event_type', errorEventsFilters.event_type);
     if (errorEventsFilters.from) params.set('from', errorEventsFilters.from);
     if (errorEventsFilters.to) params.set('to', errorEventsFilters.to);
     if (errorEventsFilters.limit) params.set('limit', errorEventsFilters.limit);
@@ -5507,8 +5509,13 @@ async function renderErrorEvents(keepState = false) {
 
     const activeFilterCount = Object.entries(errorEventsFilters).filter(([k, v]) => v !== '' && k !== 'limit').length;
 
-    function eventTypeBadge(type) {
-      if (type === 'status_error') return `<span class="badge badge-red">${t('errorEvents.eventTypeStatusError')}</span>`;
+    function eventTypeBadge(e) {
+      const type = e.event_type;
+      if (type === 'status_error') {
+        if (e.level === 'blocking_cp') return `<span class="badge badge-red">${t('errorEvents.levelBlockingCp')}</span>`;
+        if (e.level === 'blocking') return `<span class="badge badge-red">${t('errorEvents.levelBlocking')}</span>`;
+        return `<span class="badge badge-orange">${t('errorEvents.levelWarning')}</span>`;
+      }
       if (type === 'disconnect') return `<span class="badge badge-gray">${t('errorEvents.eventTypeDisconnect')}</span>`;
       if (type === 'heartbeat_timeout') return `<span class="badge badge-yellow">${t('errorEvents.eventTypeHeartbeatTimeout')}</span>`;
       if (type === 'security_event') return `<span class="badge badge-purple">${t('errorEvents.eventTypeSecurityEvent')}</span>`;
@@ -5539,6 +5546,8 @@ async function renderErrorEvents(keepState = false) {
           <select id="eeFilterType" data-onchange="applyErrorEventsFilters()">
             <option value="">${t('errorEvents.eventTypeAll')}</option>
             <option value="status_error" ${errorEventsFilters.event_type === 'status_error' ? 'selected' : ''}>${t('errorEvents.eventTypeStatusError')}</option>
+            <option value="blocking" ${errorEventsFilters.event_type === 'blocking' ? 'selected' : ''}>&nbsp;&nbsp;${t('errorEvents.filterBlocking')}</option>
+            <option value="warning" ${errorEventsFilters.event_type === 'warning' ? 'selected' : ''}>&nbsp;&nbsp;${t('errorEvents.filterWarning')}</option>
             <option value="disconnect" ${errorEventsFilters.event_type === 'disconnect' ? 'selected' : ''}>${t('errorEvents.eventTypeDisconnect')}</option>
             <option value="heartbeat_timeout" ${errorEventsFilters.event_type === 'heartbeat_timeout' ? 'selected' : ''}>${t('errorEvents.eventTypeHeartbeatTimeout')}</option>
             <option value="security_event" ${errorEventsFilters.event_type === 'security_event' ? 'selected' : ''}>${t('errorEvents.eventTypeSecurityEvent')}</option>
@@ -5576,6 +5585,7 @@ async function renderErrorEvents(keepState = false) {
           <th>${t('errorEvents.colChargepoint')}</th>
           <th>${t('errorEvents.colConnector')}</th>
           <th>${t('errorEvents.colType')}</th>
+          <th>${t('errorEvents.colStatus')}</th>
           <th>${t('errorEvents.colErrorCode')}</th>
           <th>${t('errorEvents.colVendorError')}</th>
           <th>${t('errorEvents.colInfo')}</th>
@@ -5589,7 +5599,8 @@ async function renderErrorEvents(keepState = false) {
               <td>${e.site_name ? escapeHtml(e.site_name) : '<span class="text-muted">-</span>'}</td>
               <td>${e.chargepoint_name ? escapeHtml(e.chargepoint_name) : (e.chargepoint_identity ? escapeHtml(e.chargepoint_identity) : '<span class="text-muted">-</span>')}</td>
               <td>${e.evse_id != null ? 'EVSE #' + e.evse_id + (e.connector_id != null ? ' · #' + e.connector_id : '') : (e.connector_id != null ? '#' + e.connector_id : '<span class="text-muted">-</span>')}</td>
-              <td>${eventTypeBadge(e.event_type)}</td>
+              <td>${eventTypeBadge(e)}</td>
+              <td>${e.status ? `<span class="badge ${statusBadgeClass(e.status)}">${escapeHtml(e.status)}</span>` : '<span class="text-muted">-</span>'}</td>
               <td>${e.error_code ? `<code>${escapeHtml(e.error_code)}</code>` : (e.tech_code ? `<code>${escapeHtml(e.tech_code)}</code>` : '<span class="text-muted">-</span>')}</td>
               <td>${e.vendor_error_code ? escapeHtml(e.vendor_error_code) : '<span class="text-muted">-</span>'}</td>
               <td style="max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${e.info ? escapeAttr(e.info) : ''}">${e.info ? escapeHtml(e.info) : '<span class="text-muted">-</span>'}</td>
