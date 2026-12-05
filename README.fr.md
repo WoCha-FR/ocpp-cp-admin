@@ -148,6 +148,7 @@ OCPP CP Admin permet de superviser et piloter une infrastructure de recharge pou
 ### Administration système
 - Informations système : version de l'application, uptime, mémoire Node.js, taille de la base SQLite, schéma de la base (dernière migration appliquée, avec un avertissement si la base a été mise à jour par une version plus récente de l'application), bornes connectées, compteurs d'enregistrements par table
 - Certificats : échéance du certificat HTTPS de l'interface, des certificats du serveur OCPP WSS (RSA/ECDSA), de la racine de la chaîne WSS, de la CA des certificats clients (manuelle ou locale) et des certificats clients des bornes, avec une alerte à moins de 30 jours (seul le premier certificat d'un fichier de chaîne est lu)
+- E-mail de test : envoie un e-mail de test à l'administrateur connecté pour vérifier la configuration SMTP (`notifs.mail`), avec l'erreur du serveur de messagerie affichée en cas d'échec ; limité à 5 envois par 15 minutes
 - Archive de sauvegarde (ZIP) téléchargeable : base SQLite (sûre en WAL, sans interruption de service) + certificats critiques (CA cliente locale, certificats par borne, CA mTLS manuelle)
 - Nettoyage des données historiques avec filtre par date : courbes de mesures (les transactions elles-mêmes sont conservées), messages OCPP, événements ID tags, événements d'erreur, journal des notifications, réservations expirées — ainsi qu'un VACUUM de la base
 - Rétention automatique quotidienne (durées configurables, aperçu de ce qui serait effacé) — voir [Rétention automatique](#rétention-automatique)

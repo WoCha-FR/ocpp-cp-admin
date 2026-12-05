@@ -988,6 +988,12 @@
     "certsChargepointsSummary_other": "{{count}} charge point certificates",
     "certsNextExpiry": "next expiry: {{name}}",
     "certsWarnHint": "Warning when less than {{days}} days remain. For a certificate chain, only the first certificate in the file is read.",
+    "testEmailTitle": "Test email",
+    "testEmailButton": "Send a test email to {{email}}",
+    "testEmailDisabled": "The email channel is disabled (notifs.mail.enabled in the configuration): no email can be sent.",
+    "testEmailHint": "Checks the SMTP configuration without waiting for a real alert.",
+    "testEmailSent": "Test email sent to {{email}}",
+    "testEmailFailed": "Sending failed: {{detail}}",
     "backupTitle": "Backup (database + certificates)",
     "backupButton": "Download Backup",
     "tabCleanup": "Data Cleanup",
@@ -998,8 +1004,8 @@
     "cleanupModalTitle": "Delete — {{name}}",
     "cleanupModalDateLabel": "Delete records older than:",
     "cleanupDateRequired": "Please select a date",
-    "cleanupDeletedCount": "{{count}} record deleted",
-    "cleanupDeletedCount_plural": "{{count}} records deleted",
+    "cleanupDeletedCount_one": "{{count}} record deleted",
+    "cleanupDeletedCount_other": "{{count}} records deleted",
     "vacuumTitle": "Database Optimization",
     "vacuumButton": "Optimize database",
     "vacuumConfirm": "Confirm database optimization? This operation may take some time.",
@@ -1049,8 +1055,8 @@
     "filterWarning": "Warnings",
     "colStatus": "Status",
     "noEvents": "No error events recorded.",
-    "count": "{{count}} event",
-    "count_plural": "{{count}} events",
+    "count_one": "{{count}} event",
+    "count_other": "{{count}} events",
     "colDate": "Date",
     "colChargepoint": "Chargepoint",
     "colConnector": "Connector",
@@ -1244,6 +1250,11 @@
       "emailBody": "An account has been created for you on the CP-Admin system.\n\nClick the following link to set your password:\n{{setupLink}}\n\nThis link expires in 24 hours.",
       "emailHtml": "<p>An account has been created for you on the CP-Admin system.</p><p><a href=\"{{setupLink}}\" style=\"display:inline-block;padding:10px 20px;background-color:#1976d2;color:#ffffff;text-decoration:none;border-radius:4px;font-weight:bold;\">Set my password</a></p><p style=\"color:#666;font-size:0.9em;\">This link expires in 24 hours.</p>"
     },
+    "testEmail": {
+      "emailSubject": "CP-Admin: test email",
+      "emailBody": "This test email was sent from the CP-Admin administration page ({{date}}).\n\nIf you receive it, email delivery works.",
+      "emailHtml": "<p>This test email was sent from the CP-Admin administration page ({{date}}).</p><p>If you receive it, email delivery works.</p>"
+    },
     "passwordReset": {
       "emailSubject": "CP-Admin : Password reset",
       "emailBody": "You requested a password reset.\n\nClick the following link:\n{{resetLink}}\n\nThis link expires in 30 minutes.",
@@ -1284,6 +1295,8 @@
     }
   },
   "apiErrors": {
+    "ERR_MAIL_DISABLED": "The email channel is disabled in the configuration",
+    "ERR_MAIL_FAILED": "Email sending failed",
     "ERR_RETENTION_DISABLED": "Automatic retention is disabled",
     "ERR_TARIFF_VALID_FROM": "Invalid grid date (the first grid applies since the beginning, the next ones from a YYYY-MM-DD date)",
     "ERR_TARIFF_VALID_FROM_DUPLICATE": "Two grids start on the same day",

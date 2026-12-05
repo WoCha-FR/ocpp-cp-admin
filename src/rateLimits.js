@@ -44,6 +44,9 @@ function createRateLimiters() {
     // Mot de passe oublié : 5 demandes / 15 minutes, par adresse et non par e-mail (pas de
     // blocage ciblé d'un compte par un tiers)
     forgotPassword: limiter({ windowMs: 15 * MINUTE, max: 5 }),
+    // E-mail de test (administration) : 5 envois / 15 minutes, pour ne pas faire de l'application
+    // un relais d'envoi en boucle vers le serveur SMTP
+    testEmail: limiter({ windowMs: 15 * MINUTE, max: 5 }),
   };
 }
 

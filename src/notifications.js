@@ -362,6 +362,36 @@ async function sendPasswordResetEmail(user, resetLink) {
 }
 
 /**
+ * E-mail de test (page d'administration) : vérifie la configuration SMTP sans attendre une alerte.
+ * Contrairement aux autres envois, le résultat détaillé est renvoyé pour être affiché à l'admin.
+ * @param {object} user - L'administrateur connecté (destinataire)
+ * @returns {Promise<{ success: boolean, disabled?: boolean, error?: string }>}
+ */
+async function sendTestEmail(user) {
+  const lng = user.langue || 'fr';
+  const date = new Date().toISOString();
+  const titre = trad('notifications.testEmail.emailSubject', { lng });
+  const corps = trad('notifications.testEmail.emailBody', { lng, date });
+  const html = trad('notifications.testEmail.emailHtml', { lng, date });
+  let result;
+  try {
+    result = await emailChannel.send(user, 'test_email', {}, { titre, corps, html });
+  } catch (err) {
+    result = { success: false, error: err.message };
+  }
+  if (result?.skipped && result.reason === 'CHANNEL_DISABLED') {
+    return { success: false, disabled: true };
+  }
+  const normalized = normalizeChannelResult(result);
+  if (!normalized.success) {
+    logger.error(`Test email failed for ${user.useremail}: ${normalized.error}`);
+    return { success: false, error: normalized.error };
+  }
+  logger.info(`Test email sent to ${user.useremail}`);
+  return { success: true };
+}
+
+/**
  * Envoie du mail de bienvenue et de configuration du mot de passe à un utilisateur
  * @param {object} user - L'utilisateur cible
  * @param {string} setupLink - Le lien de configuration du mot de passe
@@ -514,6 +544,7 @@ module.exports = {
   getUserEffectiveRoles,
   sendPasswordResetEmail,
   sendPasswordSetupEmail,
+  sendTestEmail,
   sendAddedToSiteEmail,
   sendRemovedFromSiteEmail,
   sendSuspendedInSiteEmail,

@@ -20,6 +20,7 @@ function buildApp() {
       : res.status(401).json({ error: 'ERR_INVALID_AUTH' })
   );
   app.post('/forgot', limiters.forgotPassword, (req, res) => res.json({ ok: true }));
+  app.post('/test-email', limiters.testEmail, (req, res) => res.json({ ok: true }));
   app.get('/data', (req, res) => res.json({ ok: true }));
   return app;
 }
@@ -58,6 +59,13 @@ describe('rateLimits', () => {
 
   it('limits forgot-password to 5 requests per address', async () => {
     const codes = await statuses(buildApp(), 6, (r) => r.post('/forgot'));
+    expect(codes).toEqual([200, 200, 200, 200, 200, 429]);
+  });
+
+  it('limits test emails to 5 per address, authenticated session included', async () => {
+    const codes = await statuses(buildApp(), 6, (r) =>
+      r.post('/test-email').set('x-test-auth', '1')
+    );
     expect(codes).toEqual([200, 200, 200, 200, 200, 429]);
   });
 

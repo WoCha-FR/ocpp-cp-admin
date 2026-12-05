@@ -22,6 +22,11 @@ jest.mock('../../src/logger', () => ({
   scope: () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() }),
 }));
 
+// web-push (ESM) ne se charge pas sous Jest : seuls les canaux inutilisés ici sont simulés,
+// le canal e-mail reste le vrai (désactivé dans config-mock)
+jest.mock('../../src/channels/webpush', () => ({ name: 'webpush', send: jest.fn() }));
+jest.mock('../../src/channels/pushover', () => ({ name: 'pushover', send: jest.fn() }));
+
 jest.mock('better-sqlite3', () => {
   const Real = jest.requireActual('better-sqlite3');
   return function (_path, opts) {
@@ -32,6 +37,7 @@ jest.mock('better-sqlite3', () => {
 const db = require('../../src/database');
 const { createBackupArchive } = require('../../src/backupArchive');
 const { getCertificatesStatus } = require('../../src/certificatesStatus');
+const notifications = require('../../src/notifications');
 
 const LEAF_CERT = path.resolve(__dirname, '../fixtures/wss-root-ca/ca-signed-leaf.crt');
 let mockClientCerts = {};
@@ -100,6 +106,18 @@ function mountAdminRoutes(app) {
       return res.status(500).json({ error: 'ERR_BACKUP_FAILED' });
     }
     res.download(zipPath, 'cpadmin-backup-test.zip', cleanup);
+  });
+
+  // Même construction que src/routes.js ; canal e-mail désactivé dans config-mock
+  app.get('/api/admin/notifications/test-email', requireRole('admin'), (req, res) => {
+    res.json({ enabled: configMock.notifs?.mail?.enabled === true, to: req.user.useremail });
+  });
+  app.post('/api/admin/notifications/test-email', requireRole('admin'), async (req, res) => {
+    const result = await notifications.sendTestEmail(req.user);
+    if (result.disabled) return res.status(409).json({ error: 'ERR_MAIL_DISABLED' });
+    if (!result.success)
+      return res.status(502).json({ error: 'ERR_MAIL_FAILED', detail: result.error });
+    res.json({ ok: true, to: req.user.useremail });
   });
 
   // Même construction que src/routes.js ; HTTPS/WSS désactivés dans config-mock : seules les
@@ -271,6 +289,37 @@ describe('GET /api/admin/info', () => {
     expect(res.body.connected).toMatchObject({ db: 0, live: 0 });
     expect(res.body.schema.latest.filename).toMatch(/^\d{3}-.+\.sql$/);
     expect(res.body.schema.unknownInDb).toEqual([]);
+  });
+});
+
+describe('/api/admin/notifications/test-email', () => {
+  beforeEach(() => {
+    db.getDb();
+  });
+
+  afterEach(() => {
+    db.closeDb();
+  });
+
+  it('réservé aux admins', async () => {
+    const app = createApp();
+    expect((await request(app).get('/api/admin/notifications/test-email')).status).toBe(401);
+    const agent = request.agent(app);
+    const csrf = await loginAs(agent, 'user@test.com', 'User!1234');
+    expect((await agent.get('/api/admin/notifications/test-email')).status).toBe(403);
+    const res = await agent.post('/api/admin/notifications/test-email').set('x-xsrf-token', csrf);
+    expect(res.status).toBe(403);
+  });
+
+  it('canal désactivé : état renvoyé, envoi refusé en 409', async () => {
+    const app = createApp();
+    const agent = request.agent(app);
+    const csrf = await loginAs(agent, 'admin@test.com', 'Admin!123');
+    const st = await agent.get('/api/admin/notifications/test-email');
+    expect(st.body).toEqual({ enabled: false, to: 'admin@test.com' });
+    const res = await agent.post('/api/admin/notifications/test-email').set('x-xsrf-token', csrf);
+    expect(res.status).toBe(409);
+    expect(res.body.error).toBe('ERR_MAIL_DISABLED');
   });
 });
 

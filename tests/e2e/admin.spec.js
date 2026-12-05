@@ -82,10 +82,40 @@ test.describe('Page Administration système', () => {
     await expect(page.locator('#adminCertsServer tbody tr')).toHaveCount(certs.server.length);
     await expect(page.locator('#adminCertsChargepoints')).toHaveCount(certs.chargepoints.length ? 1 : 0);
 
+    // E-mail de test : bouton si le canal est actif, sinon message « désactivé »
+    const mail = await (await page.request.get('/api/admin/notifications/test-email')).json();
+    await expect(page.locator('#adminTestEmailBtn')).toHaveCount(mail.enabled ? 1 : 0);
+    await expect(page.locator('#adminTestEmailDisabled')).toHaveCount(mail.enabled ? 0 : 1);
+
     const downloadPromise = page.waitForEvent('download');
     await page.locator('[data-onclick="downloadDbBackup()"]').click();
     const download = await downloadPromise;
     expect(download.suggestedFilename()).toMatch(/^cpadmin-backup-\d{4}-\d{2}-\d{2}\.zip$/);
+  });
+
+  test('e-mail de test : envoi réussi puis échec SMTP affiché (API simulée, canal actif)', async ({ loggedInPage: page }) => {
+    // L'instance de test n'a pas de serveur SMTP : réponses simulées pour couvrir l'interface
+    let attempt = 0;
+    await page.route('**/api/admin/notifications/test-email', (route) => {
+      if (route.request().method() === 'GET') {
+        return route.fulfill({ json: { enabled: true, to: 'admin@example.test' } });
+      }
+      attempt += 1;
+      return attempt === 1
+        ? route.fulfill({ json: { ok: true, to: 'admin@example.test' } })
+        : route.fulfill({ status: 502, json: { error: 'ERR_MAIL_FAILED', detail: 'Invalid login: 535 <auth>' } });
+    });
+    await page.locator('#navAdmin').click();
+    const btn = page.locator('#adminTestEmailBtn');
+    await expect(btn).toContainText('admin@example.test');
+
+    await btn.click();
+    await expect(page.locator('#adminTestEmailResult .alert-success')).toContainText('admin@example.test');
+
+    await btn.click();
+    const failure = page.locator('#adminTestEmailResult .alert-danger');
+    await expect(failure).toContainText('Invalid login: 535 <auth>');
+    await expect(page.locator('#adminTestEmailResult .alert-success')).toHaveCount(0);
   });
 
   test('nettoyage des données : annulation puis confirmation avec succès', async ({ loggedInPage: page }) => {

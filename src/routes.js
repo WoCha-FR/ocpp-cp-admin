@@ -3841,6 +3841,27 @@ router.get('/admin/info', requireRole('admin'), (req, res) => {
   });
 });
 
+// ── E-mail de test ──
+// État du canal e-mail et adresse qui recevra le test (celle de l'administrateur connecté)
+router.get('/admin/notifications/test-email', requireRole('admin'), (req, res) => {
+  res.json({ enabled: getConfig().notifs?.mail?.enabled === true, to: req.user.useremail });
+});
+
+router.post(
+  '/admin/notifications/test-email',
+  requireRole('admin'),
+  limiters.testEmail,
+  async (req, res) => {
+    const result = await notifications.sendTestEmail(req.user);
+    if (result.disabled) return res.status(409).json({ error: 'ERR_MAIL_DISABLED' });
+    // Le message d'erreur SMTP est renvoyé tel quel : réservé aux admins, il sert au diagnostic
+    if (!result.success) {
+      return res.status(502).json({ error: 'ERR_MAIL_FAILED', detail: result.error });
+    }
+    res.json({ ok: true, to: req.user.useremail });
+  }
+);
+
 // Échéances des certificats : serveur (HTTPS, WSS, racine, CA) et certificats clients des bornes
 router.get('/admin/certificates', requireRole('admin'), (req, res) => {
   res.json(

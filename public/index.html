@@ -5591,7 +5591,7 @@ async function renderErrorEvents(keepState = false) {
       </div>
     </div>
     <div class="card">
-      <div class="card-header"><h3>${events.length === 1 ? t('errorEvents.count', { count: 1 }) : t('errorEvents.count_plural', { count: events.length })}</h3></div>
+      <div class="card-header"><h3>${t('errorEvents.count', { count: events.length })}</h3></div>
       ${events.length === 0 ? `<p class="text-muted" style="padding:16px;">${t('errorEvents.noEvents')}</p>` : `
       <div class="table-wrap">
       <table>
@@ -6794,6 +6794,10 @@ async function renderAdminTabInfo() {
       <div id="adminCertsBody"><p class="text-muted" style="padding:12px 16px">${t('common.loading', { defaultValue: 'Chargement…' })}</p></div>
     </div>
     <div class="card">
+      <div class="card-header"><h3>✉️ ${t('admin.testEmailTitle')}</h3></div>
+      <div id="adminTestEmailBody" style="padding:12px 16px"><p class="text-muted">${t('common.loading', { defaultValue: 'Chargement…' })}</p></div>
+    </div>
+    <div class="card">
       <div class="card-header">
         <h3>${t('admin.backupTitle')}</h3>
       </div>
@@ -6802,7 +6806,7 @@ async function renderAdminTabInfo() {
       </div>
     </div>`;
   // Les certificats ne suivent pas le rafraîchissement automatique (15 s) : lecture des fichiers
-  await Promise.all([refreshAdminInfo(), refreshAdminCertificates()]);
+  await Promise.all([refreshAdminInfo(), refreshAdminCertificates(), renderAdminTestEmail()]);
   stopAdminAutoRefresh();
   _adminAutoRefreshTimer = setInterval(() => {
     if (currentPage === 'admin' && currentAdminTab === 'info') refreshAdminInfo();
@@ -6963,6 +6967,41 @@ async function refreshAdminCertificates() {
       ${cpHtml}
       <p class="text-muted" style="font-size:12px;margin-top:8px;">${t('admin.certsWarnHint', { days: st.warnDays })}</p>
     </div>`;
+}
+
+// ── E-mail de test (configuration SMTP) ──
+async function renderAdminTestEmail() {
+  const bodyEl = document.getElementById('adminTestEmailBody');
+  if (!bodyEl) return;
+  let st;
+  try {
+    st = await api('GET', '/admin/notifications/test-email');
+  } catch (err) {
+    bodyEl.innerHTML = `<div class="alert alert-danger">${escapeHtml(err.message)}</div>`;
+    return;
+  }
+  if (!document.getElementById('adminTestEmailBody')) return;
+  bodyEl.innerHTML = st.enabled
+    ? `<p class="text-muted" style="margin-top:0;">${t('admin.testEmailHint')}</p>
+       <button class="btn btn-primary btn-sm" id="adminTestEmailBtn" data-onclick="withBtn(this, sendAdminTestEmail)">📤 ${t('admin.testEmailButton', { email: escapeHtml(st.to) })}</button>
+       <div id="adminTestEmailResult" style="margin-top:12px;"></div>`
+    : `<p class="text-muted" id="adminTestEmailDisabled" style="margin:0;">${t('admin.testEmailDisabled')}</p>`;
+}
+
+async function sendAdminTestEmail() {
+  const resultEl = document.getElementById('adminTestEmailResult');
+  if (!resultEl) return;
+  resultEl.innerHTML = '';
+  try {
+    const res = await api('POST', '/admin/notifications/test-email');
+    resultEl.innerHTML = `<div class="alert alert-success">✅ ${t('admin.testEmailSent', { email: escapeHtml(res.to) })}</div>`;
+  } catch (err) {
+    // Échec SMTP : le message du serveur de messagerie aide au diagnostic
+    const detail = err.code === 'ERR_MAIL_FAILED' && err.data?.detail
+      ? t('admin.testEmailFailed', { detail: escapeHtml(err.data.detail) })
+      : escapeHtml(err.message);
+    resultEl.innerHTML = `<div class="alert alert-danger">❌ ${detail}</div>`;
+  }
 }
 
 function downloadDbBackup() {

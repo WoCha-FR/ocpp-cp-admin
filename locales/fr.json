@@ -988,6 +988,12 @@
     "certsChargepointsSummary_other": "{{count}} certificats de bornes",
     "certsNextExpiry": "prochaine échéance : {{name}}",
     "certsWarnHint": "Alerte à moins de {{days}} jours de l'expiration. Pour une chaîne de certificats, seul le premier du fichier est lu.",
+    "testEmailTitle": "E-mail de test",
+    "testEmailButton": "Envoyer un e-mail de test à {{email}}",
+    "testEmailDisabled": "Le canal e-mail est désactivé (notifs.mail.enabled dans la configuration) : aucun e-mail ne peut être envoyé.",
+    "testEmailHint": "Vérifie la configuration SMTP sans attendre une vraie alerte.",
+    "testEmailSent": "E-mail de test envoyé à {{email}}",
+    "testEmailFailed": "Échec de l'envoi : {{detail}}",
     "backupTitle": "Sauvegarde (base de données + certificats)",
     "backupButton": "Télécharger la sauvegarde",
     "tabCleanup": "Nettoyage des données",
@@ -998,8 +1004,8 @@
     "cleanupModalTitle": "Supprimer — {{name}}",
     "cleanupModalDateLabel": "Supprimer les enregistrements antérieurs au :",
     "cleanupDateRequired": "Veuillez sélectionner une date",
-    "cleanupDeletedCount": "{{count}} enregistrement supprimé",
-    "cleanupDeletedCount_plural": "{{count}} enregistrements supprimés",
+    "cleanupDeletedCount_one": "{{count}} enregistrement supprimé",
+    "cleanupDeletedCount_other": "{{count}} enregistrements supprimés",
     "vacuumTitle": "Optimisation de la base de données",
     "vacuumButton": "Optimiser la BDD",
     "vacuumConfirm": "Confirmer l'optimisation de la base de données ? Cette opération peut prendre du temps.",
@@ -1049,8 +1055,8 @@
     "filterWarning": "Avertissements",
     "colStatus": "Statut",
     "noEvents": "Aucun événement d'erreur enregistré.",
-    "count": "{{count}} événement",
-    "count_plural": "{{count}} événements",
+    "count_one": "{{count}} événement",
+    "count_other": "{{count}} événements",
     "colDate": "Date",
     "colChargepoint": "Borne",
     "colConnector": "Connecteur",
@@ -1244,6 +1250,11 @@
       "emailBody": "Un compte a été créé pour vous sur le système CP-Admin.\n\nCliquez sur le lien suivant pour définir votre mot de passe :\n{{setupLink}}\n\nCe lien expire dans 24 heures.",
       "emailHtml": "<p>Un compte a été créé pour vous sur le système CP-Admin.</p><p><a href=\"{{setupLink}}\" style=\"display:inline-block;padding:10px 20px;background-color:#1976d2;color:#ffffff;text-decoration:none;border-radius:4px;font-weight:bold;\">Définir mon mot de passe</a></p><p style=\"color:#666;font-size:0.9em;\">Ce lien expire dans 24 heures.</p>"
     },
+    "testEmail": {
+      "emailSubject": "CP-Admin : e-mail de test",
+      "emailBody": "Cet e-mail de test a été envoyé depuis la page d'administration de CP-Admin ({{date}}).\n\nSi vous le recevez, l'envoi des e-mails fonctionne.",
+      "emailHtml": "<p>Cet e-mail de test a été envoyé depuis la page d'administration de CP-Admin ({{date}}).</p><p>Si vous le recevez, l'envoi des e-mails fonctionne.</p>"
+    },
     "passwordReset": {
       "emailSubject": "CP-Admin : Réinitialisation de votre mot de passe",
       "emailBody": "Vous avez demandé la réinitialisation de votre mot de passe.\n\nCliquez sur le lien suivant :\n{{resetLink}}\n\nCe lien expire dans 30 minutes.",
@@ -1284,6 +1295,8 @@
     }
   },
   "apiErrors": {
+    "ERR_MAIL_DISABLED": "Le canal e-mail est désactivé dans la configuration",
+    "ERR_MAIL_FAILED": "Échec de l'envoi de l'e-mail",
     "ERR_RETENTION_DISABLED": "La rétention automatique est inactive",
     "ERR_TARIFF_VALID_FROM": "Date de grille invalide (la première grille s'applique depuis l'origine, les suivantes à partir d'une date AAAA-MM-JJ)",
     "ERR_TARIFF_VALID_FROM_DUPLICATE": "Deux grilles commencent le même jour",
