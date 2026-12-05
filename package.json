@@ -59,7 +59,7 @@
     "express-validator": "^7.3.2",
     "flatpickr": "^4.6.13",
     "helmet": "^8.3.0",
-    "i18next": "^27.2.10",
+    "i18next": "^27.2.11",
     "marked": "^18.4.0",
     "nodemailer": "^10.6.3",
     "ocpp-rpc": "2.1.2",
@@ -82,7 +82,7 @@
     "globals": "^17.15.0",
     "jest": "^30.5.2",
     "jest-environment-node": "^30.3.0",
-    "prettier": "^3.10.1",
+    "prettier": "^3.10.2",
     "secretlint": "^14.1.0",
     "supertest": "^7.3.2",
     "yauzl": "^3.4.0"
