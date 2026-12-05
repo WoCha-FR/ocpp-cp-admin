@@ -2,7 +2,7 @@ const Database = require('better-sqlite3');
 const bcrypt = require('bcryptjs');
 const path = require('path');
 const { getConfig, getConfigDir } = require('./config');
-const { runMigrations, initNewDatabase } = require('./migrator');
+const { runMigrations, initNewDatabase, getSchemaStatus } = require('./migrator');
 const tariff = require('./tariff');
 const { lastKnownMeterStop } = require('./txRecovery');
 const logger = require('./logger').scope('SQLDB');
@@ -4040,6 +4040,7 @@ function getSystemStats() {
     dbSizeBytes: getDbFileSize(),
     connectedDb,
     totalChargepoints,
+    schema: getSchemaStatus(db),
   };
 }
 

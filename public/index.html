@@ -6814,11 +6814,30 @@ async function refreshAdminInfo() {
   }
   if (!document.getElementById('adminInfoBody')) return;
 
+  // Schéma : numéro et nom de la dernière migration appliquée ; bandeau si la base contient des
+  // migrations inconnues de ce code (base mise à jour par une version plus récente)
+  const schema = info.schema || {};
+  const latestMatch = /^(\d+)-(.+)\.sql$/.exec(schema.latest?.filename || '');
+  const schemaValue = latestMatch ? latestMatch[1] : (schema.latest?.filename || '-');
+  const schemaSub = schema.latest
+    ? `${escapeHtml(latestMatch ? latestMatch[2] : '')} · ${t('admin.schemaAppliedAt', { date: formatDateShort(schema.latest.appliedAt) })}`
+    : '';
+  const unknown = schema.unknownInDb || [];
+  const schemaAlert = unknown.length
+    ? `<div class="alert alert-warning" id="adminSchemaNewer">⚠️ ${t('admin.schemaNewerThanCode', { list: escapeHtml(unknown.join(', ')) })}</div>`
+    : '';
+
   document.getElementById('adminInfoBody').innerHTML = `
+    ${schemaAlert}
     <div class="stats-grid">
       <div class="stat-card">
         <div class="stat-label">${t('admin.statVersion')}</div>
         <div class="stat-value">${escapeHtml(info.version)}</div>
+      </div>
+      <div class="stat-card" id="adminSchemaCard">
+        <div class="stat-label">${t('admin.statSchema')}</div>
+        <div class="stat-value">${escapeHtml(schemaValue)}</div>
+        ${schemaSub ? `<div class="stat-sub">${schemaSub}</div>` : ''}
       </div>
       <div class="stat-card">
         <div class="stat-label">${t('admin.statUptime')}</div>

@@ -145,7 +145,7 @@ OCPP CP Admin enables monitoring and managing electric vehicle charging infrastr
 - `/metrics` endpoint in Prometheus text format (optional bearer token protection)
 
 ### System Administration
-- System information: app version, uptime, Node.js memory usage, SQLite database size, connected charge points, per-table record counts
+- System information: app version, uptime, Node.js memory usage, SQLite database size, database schema (last migration applied, with a warning when the database was upgraded by a newer version of the application), connected charge points, per-table record counts
 - Downloadable backup archive (ZIP): SQLite database (WAL-safe, no service interruption) + critical certificates (local client CA, per-charge-point certificates, manual mTLS CA)
 - Historical data cleanup with a date filter: meter values (transaction curves, transactions themselves are kept), OCPP messages, ID tag events, error events, notification log, expired reservations — plus a database VACUUM
 - Daily automatic retention (configurable durations, preview of what would be deleted) — see [Automatic retention](#automatic-retention)

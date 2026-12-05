@@ -3836,6 +3836,7 @@ router.get('/admin/info', requireRole('admin'), (req, res) => {
       live: getConnectedClients().size,
       total: stats.totalChargepoints,
     },
+    schema: stats.schema,
   });
 });
 

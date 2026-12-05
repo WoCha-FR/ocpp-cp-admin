@@ -56,7 +56,7 @@ test.describe('Page Administration système', () => {
     await page.locator('#adminInfoBody .stats-grid').waitFor({ timeout: 10000 });
 
     const statValues = page.locator('#adminInfoBody .stat-value');
-    await expect(statValues).toHaveCount(5);
+    await expect(statValues).toHaveCount(6);
     for (const value of await statValues.allTextContents()) {
       expect(value.trim().length).toBeGreaterThan(0);
     }
@@ -64,6 +64,11 @@ test.describe('Page Administration système', () => {
     // Bornes connectées : « connectées / total des bornes » ; l'écart avec la base n'apparaît que
     // s'il existe (ADM-01)
     const info = await (await page.request.get('/api/admin/info')).json();
+    // Schéma : numéro de la dernière migration appliquée, pas de bandeau sur une base à jour
+    await expect(page.locator('#adminSchemaCard .stat-value')).toHaveText(
+      info.schema.latest.filename.split('-')[0]
+    );
+    await expect(page.locator('#adminSchemaNewer')).toHaveCount(0);
     expect(info.connected.total).toBeGreaterThanOrEqual(info.connected.live);
     await expect(statValues.last()).toHaveText(`${info.connected.live} / ${info.connected.total}`);
     await expect(page.locator('#adminConnectedMismatch')).toHaveCount(

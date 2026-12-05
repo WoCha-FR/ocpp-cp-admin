@@ -70,6 +70,7 @@ function mountAdminRoutes(app) {
       dbSizeBytes: stats.dbSizeBytes,
       counts: stats.counts,
       connected: { db: stats.connectedDb, live: 0, total: stats.totalChargepoints },
+      schema: stats.schema,
     });
   });
 
@@ -250,6 +251,8 @@ describe('GET /api/admin/info', () => {
     expect(typeof res.body.dbSizeBytes).toBe('number');
     expect(res.body.counts).toHaveProperty('transactions');
     expect(res.body.connected).toMatchObject({ db: 0, live: 0 });
+    expect(res.body.schema.latest.filename).toMatch(/^\d{3}-.+\.sql$/);
+    expect(res.body.schema.unknownInDb).toEqual([]);
   });
 });
 
