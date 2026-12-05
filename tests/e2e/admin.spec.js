@@ -75,6 +75,13 @@ test.describe('Page Administration système', () => {
       info.connected.db === info.connected.live ? 0 : 1
     );
 
+    // Certificats : la carte se remplit avec ce que renvoie l'API (serveur et bornes), sans erreur
+    const certs = await (await page.request.get('/api/admin/certificates')).json();
+    await expect(page.locator('#adminCertsBody .text-muted').last()).toContainText(String(certs.warnDays));
+    await expect(page.locator('#adminCertsBody .alert-danger')).toHaveCount(0);
+    await expect(page.locator('#adminCertsServer tbody tr')).toHaveCount(certs.server.length);
+    await expect(page.locator('#adminCertsChargepoints')).toHaveCount(certs.chargepoints.length ? 1 : 0);
+
     const downloadPromise = page.waitForEvent('download');
     await page.locator('[data-onclick="downloadDbBackup()"]').click();
     const download = await downloadPromise;

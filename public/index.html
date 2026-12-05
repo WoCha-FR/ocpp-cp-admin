@@ -6788,13 +6788,21 @@ async function renderAdminTabInfo() {
     </div>
     <div class="card">
       <div class="card-header">
+        <h3>🔐 ${t('admin.certsTitle')}</h3>
+        <button class="btn btn-secondary btn-sm" data-onclick="withBtn(this, refreshAdminCertificates)">${t('common.refresh')}</button>
+      </div>
+      <div id="adminCertsBody"><p class="text-muted" style="padding:12px 16px">${t('common.loading', { defaultValue: 'Chargement…' })}</p></div>
+    </div>
+    <div class="card">
+      <div class="card-header">
         <h3>${t('admin.backupTitle')}</h3>
       </div>
       <div style="padding:12px 16px">
         <button class="btn btn-primary btn-sm" data-onclick="downloadDbBackup()">📥 ${t('admin.backupButton')}</button>
       </div>
     </div>`;
-  await refreshAdminInfo();
+  // Les certificats ne suivent pas le rafraîchissement automatique (15 s) : lecture des fichiers
+  await Promise.all([refreshAdminInfo(), refreshAdminCertificates()]);
   stopAdminAutoRefresh();
   _adminAutoRefreshTimer = setInterval(() => {
     if (currentPage === 'admin' && currentAdminTab === 'info') refreshAdminInfo();
@@ -6878,6 +6886,83 @@ async function refreshAdminInfo() {
         })()}
       </tbody>
     </table>`;
+}
+
+// ── Échéances des certificats ──
+function certStatusBadge(c) {
+  switch (c.status) {
+    case 'ok':
+      return `<span class="badge badge-green">${t('admin.certDaysLeft', { count: c.daysLeft })}</span>`;
+    case 'expiring':
+      return `<span class="badge badge-orange">⚠️ ${t('admin.certDaysLeft', { count: c.daysLeft })}</span>`;
+    case 'expired':
+      return `<span class="badge badge-red">❌ ${t('admin.certExpired')}</span>`;
+    case 'missing':
+      return `<span class="badge badge-red">❌ ${t('admin.certMissing')}</span>`;
+    default:
+      return `<span class="badge badge-red">❌ ${t('admin.certUnreadable')}</span>`;
+  }
+}
+
+async function refreshAdminCertificates() {
+  const bodyEl = document.getElementById('adminCertsBody');
+  if (!bodyEl) return;
+  let st;
+  try {
+    st = await api('GET', '/admin/certificates');
+  } catch (err) {
+    bodyEl.innerHTML = `<div class="alert alert-danger">${escapeHtml(err.message)}</div>`;
+    return;
+  }
+  if (!document.getElementById('adminCertsBody')) return;
+
+  const certCells = (c) => `
+    <td>${c.subject ? `<div class="td-primary">${escapeHtml(c.subject)}</div><div class="td-meta">${t('admin.certIssuer', { issuer: escapeHtml(c.issuer) })}</div>` : `<span class="td-meta">${escapeHtml(c.file)}</span>`}</td>
+    <td class="td-date">${c.validTo ? formatDateShort(c.validTo) : '-'}</td>
+    <td>${certStatusBadge(c)}</td>`;
+
+  const serverRows = st.server.map(c => `
+    <tr data-cert-kind="${escapeAttr(c.kind)}">
+      <td title="${escapeAttr(c.file)}">${t(`admin.certKind_${c.kind}`)}</td>
+      ${certCells(c)}
+    </tr>`).join('');
+  const serverHtml = st.server.length
+    ? `<table class="table" id="adminCertsServer">
+        <thead><tr><th>${t('admin.certColRole')}</th><th>${t('admin.certColSubject')}</th><th>${t('admin.certColExpires')}</th><th>${t('admin.certColStatus')}</th></tr></thead>
+        <tbody>${serverRows}</tbody>
+      </table>`
+    : `<p class="text-muted">${t('admin.certsNoneServer')}</p>`;
+
+  // Bornes : déjà triées par échéance (la plus proche en premier) ; dépliées s'il y a à faire
+  const cps = st.chargepoints;
+  let cpHtml = '';
+  if (cps.length) {
+    const first = cps[0];
+    const needsAction = cps.some(c => c.status !== 'ok');
+    const rows = cps.map(c => `
+      <tr>
+        <td><div class="td-primary">${escapeHtml(c.cpname || c.identity)}</div>${c.cpname && c.cpname !== c.identity ? `<div class="td-meta mono-id">${escapeHtml(c.identity)}</div>` : ''}</td>
+        ${certCells(c)}
+      </tr>`).join('');
+    cpHtml = `
+      <details id="adminCertsChargepoints" ${needsAction ? 'open' : ''} style="margin-top:12px;">
+        <summary style="cursor:pointer;">
+          ${t('admin.certsChargepointsSummary', { count: cps.length })}
+          — ${t('admin.certsNextExpiry', { name: escapeHtml(first.cpname || first.identity) })} ${certStatusBadge(first)}
+        </summary>
+        <table class="table" style="margin-top:8px;">
+          <thead><tr><th>${t('admin.certColChargepoint')}</th><th>${t('admin.certColSubject')}</th><th>${t('admin.certColExpires')}</th><th>${t('admin.certColStatus')}</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </details>`;
+  }
+
+  bodyEl.innerHTML = `
+    <div style="padding:12px 16px">
+      ${serverHtml}
+      ${cpHtml}
+      <p class="text-muted" style="font-size:12px;margin-top:8px;">${t('admin.certsWarnHint', { days: st.warnDays })}</p>
+    </div>`;
 }
 
 function downloadDbBackup() {

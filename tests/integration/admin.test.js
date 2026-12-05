@@ -31,6 +31,10 @@ jest.mock('better-sqlite3', () => {
 
 const db = require('../../src/database');
 const { createBackupArchive } = require('../../src/backupArchive');
+const { getCertificatesStatus } = require('../../src/certificatesStatus');
+
+const LEAF_CERT = path.resolve(__dirname, '../fixtures/wss-root-ca/ca-signed-leaf.crt');
+let mockClientCerts = {};
 const { createTestApp } = require('../helpers/app-factory');
 
 async function loginAs(agent, email, password) {
@@ -96,6 +100,20 @@ function mountAdminRoutes(app) {
       return res.status(500).json({ error: 'ERR_BACKUP_FAILED' });
     }
     res.download(zipPath, 'cpadmin-backup-test.zip', cleanup);
+  });
+
+  // Même construction que src/routes.js ; HTTPS/WSS désactivés dans config-mock : seules les
+  // bornes avec un certificat client (posé par le test) apparaissent
+  app.get('/api/admin/certificates', requireRole('admin'), (req, res) => {
+    res.json(
+      getCertificatesStatus({
+        config: configMock,
+        configDir: os.tmpdir(),
+        localCaCertPath: path.join(os.tmpdir(), 'cpadmin-test-absent-ca.crt'),
+        chargepoints: db.getAllChargepoints(),
+        clientCertPath: (identity) => mockClientCerts[identity] || null,
+      })
+    );
   });
 
   const BEFORE_DATE_RE = /^\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2}:\d{2})?$/;
@@ -253,6 +271,44 @@ describe('GET /api/admin/info', () => {
     expect(res.body.connected).toMatchObject({ db: 0, live: 0 });
     expect(res.body.schema.latest.filename).toMatch(/^\d{3}-.+\.sql$/);
     expect(res.body.schema.unknownInDb).toEqual([]);
+  });
+});
+
+describe('GET /api/admin/certificates', () => {
+  beforeEach(() => {
+    db.getDb();
+    mockClientCerts = {};
+  });
+
+  afterEach(() => {
+    db.closeDb();
+  });
+
+  it('retourne 401 si non authentifié, 403 pour un non-admin', async () => {
+    const app = createApp();
+    expect((await request(app).get('/api/admin/certificates')).status).toBe(401);
+    const agent = request.agent(app);
+    await loginAs(agent, 'user@test.com', 'User!1234');
+    expect((await agent.get('/api/admin/certificates')).status).toBe(403);
+  });
+
+  it('liste les certificats clients des bornes pour un admin', async () => {
+    const cp = db.createChargepoint('CERT-CP-1', 'Borne cert', 'pass');
+    mockClientCerts['CERT-CP-1'] = LEAF_CERT;
+    const app = createApp();
+    const agent = request.agent(app);
+    await loginAs(agent, 'admin@test.com', 'Admin!123');
+    const res = await agent.get('/api/admin/certificates');
+    expect(res.status).toBe(200);
+    expect(res.body.server).toEqual([]);
+    expect(res.body.warnDays).toBe(30);
+    expect(res.body.chargepoints).toHaveLength(1);
+    expect(res.body.chargepoints[0]).toMatchObject({
+      chargepointId: cp.id,
+      identity: 'CERT-CP-1',
+      subject: 'leaf.local',
+      status: 'ok',
+    });
   });
 });
 

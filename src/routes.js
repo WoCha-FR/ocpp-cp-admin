@@ -30,6 +30,7 @@ const { checkCommandAllowed } = require('./ocppCommandPolicy');
 const { startBlockReason } = require('./chargepointPolicy');
 const { canAccessIdTag, idTagWriteError, canOwnGlobalTag } = require('./idTagPolicy');
 const { createBackupArchive } = require('./backupArchive');
+const { getCertificatesStatus } = require('./certificatesStatus');
 const {
   parseErrorCodesCsv,
   buildErrorCodesCsv,
@@ -3838,6 +3839,22 @@ router.get('/admin/info', requireRole('admin'), (req, res) => {
     },
     schema: stats.schema,
   });
+});
+
+// Échéances des certificats : serveur (HTTPS, WSS, racine, CA) et certificats clients des bornes
+router.get('/admin/certificates', requireRole('admin'), (req, res) => {
+  res.json(
+    getCertificatesStatus({
+      config: getConfig(),
+      configDir: getConfigDir(),
+      localCaCertPath: certAuthority.clientCaPaths().certPath,
+      chargepoints: db.getAllChargepoints(),
+      clientCertPath: (identity) =>
+        certAuthority.hasClientCert(identity)
+          ? certAuthority.getClientCertPaths(identity).certPath
+          : null,
+    })
+  );
 });
 
 // Archive ZIP : base SQLite + certificats critiques (CA locale, certs par borne, CA mTLS) + MANIFEST.txt

@@ -146,6 +146,7 @@ OCPP CP Admin enables monitoring and managing electric vehicle charging infrastr
 
 ### System Administration
 - System information: app version, uptime, Node.js memory usage, SQLite database size, database schema (last migration applied, with a warning when the database was upgraded by a newer version of the application), connected charge points, per-table record counts
+- Certificates: expiry of the web interface HTTPS certificate, OCPP WSS server certificates (RSA/ECDSA), WSS chain root, client certificate CA (manual or local) and charge point client certificates, with a warning when less than 30 days remain (only the first certificate of a chain file is read)
 - Downloadable backup archive (ZIP): SQLite database (WAL-safe, no service interruption) + critical certificates (local client CA, per-charge-point certificates, manual mTLS CA)
 - Historical data cleanup with a date filter: meter values (transaction curves, transactions themselves are kept), OCPP messages, ID tag events, error events, notification log, expired reservations — plus a database VACUUM
 - Daily automatic retention (configurable durations, preview of what would be deleted) — see [Automatic retention](#automatic-retention)
