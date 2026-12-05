@@ -1033,7 +1033,6 @@
     "consoleHistoryTitle": "Historique (session)",
     "consoleNoHistory": "Aucune commande envoyée pour l'instant",
     "tabCompare": "Comparaison OCPP",
-    "tabVendorCodes": "Codes fournisseur",
     "compareTitle": "Comparaison des paramètres OCPP entre bornes",
     "compareHint": "Sélectionnez de 2 à 4 bornes de même version OCPP à comparer.",
     "compareRunBtn": "Comparer",
@@ -1516,6 +1515,7 @@
   "configEditor": {
     "title": "Éditeur de configuration",
     "tabApp": "Application",
+    "tabVendorCodes": "Codes fournisseur",
     "tabChargepoints": "Bornes",
     "restartWarning": "Toute modification entraîne un redémarrage automatique du serveur.",
     "saveRestart": "Enregistrer et redémarrer",

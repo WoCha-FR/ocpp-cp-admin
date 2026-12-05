@@ -93,6 +93,7 @@ OCPP CP Admin enables monitoring and managing electric vehicle charging infrastr
 - Persistent log of hardware/network errors: `StatusNotification` faults, disconnections (after grace period), heartbeat timeouts
 - Connector errors are classified from the status received with the error code: **Charge point fault** (`Faulted` on connector 0), **Connector fault** (`Faulted`) or **Warning** (error code without `Faulted`, e.g. `HighTemperature` during a charge that keeps going; in OCPP 2.0.1, `Problem` without a `Faulted` status). The *Status* column shows the OCPP status at the time of the alert
 - Meaning of vendor codes (`vendorErrorCode` 1.6, `techCode` 2.0.1) shown below the code, based on the charge point's vendor and model — see [Vendor Error Codes](#vendor-error-codes)
+- Vendor error code dictionary per vendor and model (**Configuration** page > **Vendor codes** tab): manual entry, CSV import / export
 - Global view filterable by charge point, event type, OCPP version, and date range
 - Accessible to managers and admins
 - Real-time updates via WebSocket
@@ -153,7 +154,6 @@ OCPP CP Admin enables monitoring and managing electric vehicle charging infrastr
 - Daily automatic retention (configurable durations, preview of what would be deleted) — see [Automatic retention](#automatic-retention)
 - Raw OCPP console: send any command with arbitrary JSON parameters to a connected charge point, with an in-session history
 - Comparison of OCPP parameters between charge points of the same OCPP version, with discrepancies highlighted and forced (override) values flagged
-- Vendor error code dictionary per vendor and model: manual entry, CSV import / export — see [Vendor Error Codes](#vendor-error-codes)
 - Restricted to administrators only
 
 ---
@@ -1037,7 +1037,7 @@ Charge points often send an error with a **vendor-specific code** (`vendorErrorC
 
 ### Managing the dictionary
 
-**System Administration** page > **Vendor codes** tab (administrators):
+**Configuration** page > **Vendor codes** tab (administrators):
 - Choose the vendor / model pair: the pairs of known charge points are listed, with the charge points concerned; **Other vendor / model** lets you enter one before a charge point of that model is connected.
 - **Add / Edit / Delete** a code manually (code, label, optional details), or **Add this code** straight from an alert whose code is unknown.
 - **Import a CSV** for the selected pair: **Merge** (adds new codes, updates existing ones) or **Replace** (first deletes all codes of the pair). A report gives the codes added and updated, and the rejected lines with their number and reason.
@@ -1151,7 +1151,7 @@ Full access to all features:
 - View all transactions and OCPP messages
 - Global CSV export
 - Energy tariffs of every site
-- Exclusive access to the System Administration page (system info/backup, data cleanup, raw OCPP console, OCPP parameter comparison, vendor error codes)
+- Exclusive access to the System Administration page (system info/backup, data cleanup, raw OCPP console, OCPP parameter comparison) and to the Configuration page (application settings, initial charge point configuration, vendor error codes)
 - Can also be a user on one or more sites
 
 ### Manager (`manager`)

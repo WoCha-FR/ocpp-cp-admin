@@ -8,9 +8,9 @@ const DELTA = path.join(__dirname, '../fixtures/delta-error-codes.csv');
 const BOM = String.fromCharCode(0xfeff);
 
 async function openVendorCodesTab(page) {
-  await page.locator('#navAdmin').click();
-  await page.locator('[data-onclick="switchAdminTab(\'vendorcodes\')"]').click();
-  await expect(page.locator('#adminTabContent .card-header h3').first()).toBeVisible({ timeout: 10000 });
+  await page.locator('#navConfigEditor').click();
+  await page.locator('[data-onclick="switchConfigTab(\'vendorcodes\')"]').click();
+  await expect(page.locator('#configTabContent .card-header h3').first()).toBeVisible({ timeout: 10000 });
 }
 
 // Couple fabricant / modèle saisi à la main (aucune borne de ce fabricant en base e2e)

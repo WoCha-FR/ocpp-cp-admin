@@ -94,6 +94,7 @@ OCPP CP Admin permet de superviser et piloter une infrastructure de recharge pou
 - Journal persistant des erreurs matérielles/réseau : fautes `StatusNotification`, déconnexions (après la période de grâce), timeouts heartbeat
 - Les erreurs connecteur sont classées selon le statut reçu avec le code d'erreur : **Panne borne** (`Faulted` sur le connecteur 0), **Panne connecteur** (`Faulted`) ou **Avertissement** (code d'erreur sans `Faulted`, par exemple `HighTemperature` pendant une charge qui continue ; en OCPP 2.0.1, `Problem` sans statut `Faulted`). La colonne *Statut* affiche le statut OCPP au moment de l'alerte
 - Signification des codes fournisseur (`vendorErrorCode` 1.6, `techCode` 2.0.1) affichée sous le code, selon le fabricant et le modèle de la borne — voir [Codes d'erreur fournisseur](#codes-derreur-fournisseur)
+- Dictionnaire des codes d'erreur fournisseur par fabricant et modèle (page **Configuration** > onglet **Codes fournisseur**) : saisie, import / export CSV
 - Vue globale filtrable par borne, type d'événement, version OCPP et plage de dates
 - Accessible aux managers et administrateurs
 - Mise à jour temps réel via WebSocket
@@ -154,7 +155,6 @@ OCPP CP Admin permet de superviser et piloter une infrastructure de recharge pou
 - Rétention automatique quotidienne (durées configurables, aperçu de ce qui serait effacé) — voir [Rétention automatique](#rétention-automatique)
 - Console OCPP brute : envoi de n'importe quelle commande avec des paramètres JSON libres à une borne connectée, avec un historique en session
 - Comparaison des paramètres OCPP entre bornes de même version OCPP, avec mise en évidence des écarts et des valeurs forcées (overrides)
-- Dictionnaire des codes d'erreur fournisseur par fabricant et modèle : saisie, import / export CSV — voir [Codes d'erreur fournisseur](#codes-derreur-fournisseur)
 - Réservée aux administrateurs
 
 ---
@@ -1031,7 +1031,7 @@ Les bornes accompagnent souvent une erreur d'un **code propre au fabricant** (`v
 
 ### Gérer le dictionnaire
 
-Page **Administration système** > onglet **Codes fournisseur** (administrateurs) :
+Page **Configuration** > onglet **Codes fournisseur** (administrateurs) :
 - Choisir le couple fabricant / modèle : ceux des bornes connues sont proposés, avec les bornes concernées ; **Autre fabricant / modèle** permet d'en saisir un avant qu'une borne de ce modèle soit connectée.
 - **Ajouter / Modifier / Supprimer** un code à la main (code, libellé, détails facultatifs), ou **Ajouter ce code** directement depuis une alerte dont le code est inconnu.
 - **Importer un CSV** pour le couple sélectionné : **Fusionner** (ajoute les nouveaux codes, met à jour les existants) ou **Remplacer** (supprime d'abord tous les codes du couple). Un compte-rendu indique les codes ajoutés et mis à jour, et les lignes rejetées avec leur numéro et la raison.
@@ -1145,7 +1145,7 @@ Accès complet à toutes les fonctionnalités :
 - Visualisation de toutes les transactions et messages OCPP
 - Export CSV global
 - Tarifs de l'énergie de tous les sites
-- Accès exclusif à la page Administration système (infos système/sauvegarde, nettoyage des données, console OCPP brute, comparaison des paramètres OCPP, codes d'erreur fournisseur)
+- Accès exclusif à la page Administration système (infos système/sauvegarde, nettoyage des données, console OCPP brute, comparaison des paramètres OCPP) et à la page Configuration (paramètres de l'application, configuration initiale des bornes, codes d'erreur fournisseur)
 - Peut également être utilisateur sur un ou plusieurs sites
 
 ### Manager (`manager`)
