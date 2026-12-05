@@ -31,6 +31,7 @@ const { startBlockReason } = require('./chargepointPolicy');
 const { canAccessIdTag, idTagWriteError, canOwnGlobalTag } = require('./idTagPolicy');
 const { createBackupArchive } = require('./backupArchive');
 const { getCertificatesStatus } = require('./certificatesStatus');
+const { getEnvironmentInfo } = require('./systemInfo');
 const {
   parseErrorCodesCsv,
   buildErrorCodesCsv,
@@ -3838,6 +3839,11 @@ router.get('/admin/info', requireRole('admin'), (req, res) => {
       total: stats.totalChargepoints,
     },
     schema: stats.schema,
+    env: getEnvironmentInfo({
+      sqliteVersion: stats.sqliteVersion,
+      logLevel: getConfig().loglevel || 'error',
+    }),
+    lastBackup: stats.lastBackup,
   });
 });
 
@@ -3900,6 +3906,7 @@ router.get('/admin/db/backup', requireRole('admin'), async (req, res) => {
       configDir: getConfigDir(),
     });
     for (const w of warnings) logger.warn(`Backup: ${w}`);
+    db.recordDatabaseBackup({ sizeBytes: fs.statSync(zipPath).size });
   } catch (e) {
     logger.error(`Backup failed: ${e.message}`);
     cleanup();

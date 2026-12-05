@@ -82,6 +82,10 @@ test.describe('Page Administration système', () => {
     await expect(page.locator('#adminCertsServer tbody tr')).toHaveCount(certs.server.length);
     await expect(page.locator('#adminCertsChargepoints')).toHaveCount(certs.chargepoints.length ? 1 : 0);
 
+    // Environnement : 7 informations sur 4 lignes, version de Node.js affichée
+    await expect(page.locator('#adminEnvTable tr')).toHaveCount(4);
+    await expect(page.locator('#adminEnvTable')).toContainText(info.env.node);
+
     // E-mail de test : bouton si le canal est actif, sinon message « désactivé »
     const mail = await (await page.request.get('/api/admin/notifications/test-email')).json();
     await expect(page.locator('#adminTestEmailBtn')).toHaveCount(mail.enabled ? 1 : 0);
@@ -91,6 +95,14 @@ test.describe('Page Administration système', () => {
     await page.locator('[data-onclick="downloadDbBackup()"]').click();
     const download = await downloadPromise;
     expect(download.suggestedFilename()).toMatch(/^cpadmin-backup-\d{4}-\d{2}-\d{2}\.zip$/);
+
+    // Archive générée : date notée, affichée sans alerte après actualisation
+    const after = await (await page.request.get('/api/admin/info')).json();
+    expect(Date.now() - Date.parse(after.lastBackup.at)).toBeLessThan(60000);
+    expect(after.lastBackup.sizeBytes).toBeGreaterThan(0);
+    await page.locator('[data-onclick="withBtn(this, refreshAdminInfo)"]').click();
+    await expect(page.locator('#adminBackupState p.text-muted')).toBeVisible();
+    await expect(page.locator('#adminBackupState .alert-warning')).toHaveCount(0);
   });
 
   test('e-mail de test : envoi réussi puis échec SMTP affiché (API simulée, canal actif)', async ({ loggedInPage: page }) => {

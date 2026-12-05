@@ -3,6 +3,7 @@ const bcrypt = require('bcryptjs');
 const path = require('path');
 const { getConfig, getConfigDir } = require('./config');
 const { runMigrations, initNewDatabase, getSchemaStatus } = require('./migrator');
+const { readLastBackup, recordBackup } = require('./backupState');
 const tariff = require('./tariff');
 const { lastKnownMeterStop } = require('./txRecovery');
 const logger = require('./logger').scope('SQLDB');
@@ -4041,11 +4042,18 @@ function getSystemStats() {
     connectedDb,
     totalChargepoints,
     schema: getSchemaStatus(db),
+    sqliteVersion: db.prepare('SELECT sqlite_version() AS v').get().v,
+    lastBackup: readLastBackup(DB_PATH),
   };
 }
 
 async function backupDatabase(dest) {
   await db.backup(dest);
+}
+
+// Note la génération d'une archive de sauvegarde (fichier d'état à côté de la base)
+function recordDatabaseBackup(info) {
+  recordBackup(DB_PATH, info);
 }
 
 // ── Admin — nettoyage des données ──
@@ -4209,6 +4217,7 @@ module.exports = {
   getDb,
   closeDb,
   getSystemStats,
+  recordDatabaseBackup,
   backupDatabase,
   estimateTableSize,
   getCleanupStats,

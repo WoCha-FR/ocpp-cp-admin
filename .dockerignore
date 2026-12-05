@@ -9,6 +9,7 @@ config/config.json
 config/config.dev.json
 config/*.db
 config/*.db-*
+config/*.last-backup.json
 config/certs/*
 !config/certs/isrg-root-x1.pem
 # Backups (ZIP: database + private keys) and site-specific legal pages: never in the image

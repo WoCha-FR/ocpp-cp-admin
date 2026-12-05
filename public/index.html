@@ -6803,6 +6803,7 @@ async function renderAdminTabInfo() {
       </div>
       <div style="padding:12px 16px">
         <button class="btn btn-primary btn-sm" data-onclick="downloadDbBackup()">📥 ${t('admin.backupButton')}</button>
+        <div id="adminBackupState" style="margin-top:12px;"></div>
       </div>
     </div>`;
   // Les certificats ne suivent pas le rafraîchissement automatique (15 s) : lecture des fichiers
@@ -6870,6 +6871,7 @@ async function refreshAdminInfo() {
         ${info.connected.db !== info.connected.live ? `<div class="stat-sub" id="adminConnectedMismatch">${t('admin.statConnectedDbMismatch', { count: info.connected.db })}</div>` : ''}
       </div>
     </div>
+    ${renderAdminEnvTable(info.env)}
     <h4>${t('admin.countsTitle')}</h4>
     <table class="table">
       <tbody>
@@ -6890,6 +6892,7 @@ async function refreshAdminInfo() {
         })()}
       </tbody>
     </table>`;
+  renderAdminBackupState(info.lastBackup);
 }
 
 // ── Échéances des certificats ──
@@ -7002,6 +7005,44 @@ async function sendAdminTestEmail() {
       : escapeHtml(err.message);
     resultEl.innerHTML = `<div class="alert alert-danger">❌ ${detail}</div>`;
   }
+}
+
+// Environnement d'exécution : tableau à deux paires par ligne (comme les compteurs)
+function renderAdminEnvTable(env) {
+  if (!env) return '';
+  const val = (v) => (v ? escapeHtml(v) : '-');
+  const entries = [
+    ['Node.js', val(env.node)],
+    ['SQLite', val(env.sqlite)],
+    [t('admin.envOpenssl'), val(env.openssl)],
+    [t('admin.envPlatform'), val(env.platform)],
+    [t('admin.envContainer'), env.container ? t('common.yes') : t('common.no')],
+    [t('admin.envTimeZone'), val(env.timeZone)],
+    [t('admin.envLogLevel'), val(env.logLevel)],
+  ];
+  const rows = [];
+  for (let i = 0; i < entries.length; i += 2) {
+    const pair = entries.slice(i, i + 2);
+    rows.push(`<tr>${pair.map(([k, v]) => `<td>${k}</td><td class="td-primary">${v}</td>`).join('')}${pair.length < 2 ? '<td></td><td></td>' : ''}</tr>`);
+  }
+  return `<h4>${t('admin.envTitle')}</h4><table class="table" id="adminEnvTable"><tbody>${rows.join('')}</tbody></table>`;
+}
+
+// Dernière sauvegarde générée depuis l'interface ; alerte si aucune ou trop ancienne
+const BACKUP_WARN_DAYS = 30;
+function renderAdminBackupState(lastBackup) {
+  const el = document.getElementById('adminBackupState');
+  if (!el) return;
+  if (!lastBackup) {
+    el.innerHTML = `<div class="alert alert-warning" style="margin:0;">⚠️ ${t('admin.backupNever')}</div>`;
+    return;
+  }
+  const ageDays = Math.floor((Date.now() - Date.parse(lastBackup.at)) / 86400000);
+  const size = lastBackup.sizeBytes != null ? ` (${formatBytes(lastBackup.sizeBytes)})` : '';
+  const text = `${t('admin.backupLast', { date: formatDateShort(lastBackup.at) })}${size}`;
+  el.innerHTML = ageDays > BACKUP_WARN_DAYS
+    ? `<div class="alert alert-warning" style="margin:0;">⚠️ ${text} — ${t('admin.backupOld', { count: ageDays })}</div>`
+    : `<p class="text-muted" style="margin:0;">${text}</p>`;
 }
 
 function downloadDbBackup() {

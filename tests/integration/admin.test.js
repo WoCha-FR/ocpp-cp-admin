@@ -38,6 +38,7 @@ const db = require('../../src/database');
 const { createBackupArchive } = require('../../src/backupArchive');
 const { getCertificatesStatus } = require('../../src/certificatesStatus');
 const notifications = require('../../src/notifications');
+const { getEnvironmentInfo } = require('../../src/systemInfo');
 
 const LEAF_CERT = path.resolve(__dirname, '../fixtures/wss-root-ca/ca-signed-leaf.crt');
 let mockClientCerts = {};
@@ -81,6 +82,11 @@ function mountAdminRoutes(app) {
       counts: stats.counts,
       connected: { db: stats.connectedDb, live: 0, total: stats.totalChargepoints },
       schema: stats.schema,
+      env: getEnvironmentInfo({
+        sqliteVersion: stats.sqliteVersion,
+        logLevel: configMock.loglevel,
+      }),
+      lastBackup: stats.lastBackup,
     });
   });
 
@@ -289,6 +295,8 @@ describe('GET /api/admin/info', () => {
     expect(res.body.connected).toMatchObject({ db: 0, live: 0 });
     expect(res.body.schema.latest.filename).toMatch(/^\d{3}-.+\.sql$/);
     expect(res.body.schema.unknownInDb).toEqual([]);
+    expect(res.body.env).toMatchObject({ node: process.version, logLevel: 'error' });
+    expect(res.body.env.sqlite).toMatch(/^\d+\.\d+/);
   });
 });
 

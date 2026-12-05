@@ -145,10 +145,10 @@ OCPP CP Admin enables monitoring and managing electric vehicle charging infrastr
 - `/metrics` endpoint in Prometheus text format (optional bearer token protection)
 
 ### System Administration
-- System information: app version, uptime, Node.js memory usage, SQLite database size, database schema (last migration applied, with a warning when the database was upgraded by a newer version of the application), connected charge points, per-table record counts
+- System information: app version, uptime, Node.js memory usage, SQLite database size, environment (Node.js, SQLite and OpenSSL versions, system, container, time zone, log level), database schema (last migration applied, with a warning when the database was upgraded by a newer version of the application), connected charge points, per-table record counts
 - Certificates: expiry of the web interface HTTPS certificate, OCPP WSS server certificates (RSA/ECDSA), WSS chain root, client certificate CA (manual or local) and charge point client certificates, with a warning when less than 30 days remain (only the first certificate of a chain file is read)
 - Test email: sends a test email to the logged-in administrator to check the SMTP configuration (`notifs.mail`), with the mail server error shown on failure; limited to 5 sends per 15 minutes
-- Downloadable backup archive (ZIP): SQLite database (WAL-safe, no service interruption) + critical certificates (local client CA, per-charge-point certificates, manual mTLS CA)
+- Downloadable backup archive (ZIP): SQLite database (WAL-safe, no service interruption) + critical certificates (local client CA, per-charge-point certificates, manual mTLS CA); the date of the last archive generated from this page is shown below the button (in `<dbname>.last-backup.json` next to the database), with a warning when there is none or it is older than 30 days
 - Historical data cleanup with a date filter: meter values (transaction curves, transactions themselves are kept), OCPP messages, ID tag events, error events, notification log, expired reservations — plus a database VACUUM
 - Daily automatic retention (configurable durations, preview of what would be deleted) — see [Automatic retention](#automatic-retention)
 - Raw OCPP console: send any command with arbitrary JSON parameters to a connected charge point, with an in-session history
