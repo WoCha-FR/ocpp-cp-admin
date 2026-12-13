@@ -5,8 +5,39 @@ CREATE TABLE IF NOT EXISTS sites (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   sname TEXT(75) UNIQUE NOT NULL,
   address TEXT,
+  currency TEXT DEFAULT 'EUR',
+  timezone TEXT DEFAULT 'Europe/Paris',
+  default_price_per_kwh REAL,
+  archived_at TEXT,
+  auto_web_badge INTEGER NOT NULL DEFAULT 1 CHECK (auto_web_badge IN (0, 1)),
   created_at TEXT DEFAULT (datetime('now'))
 );
+
+-- Grilles datées (migration 014) : chacune s'applique à partir de valid_from (jour local du site)
+-- jusqu'à la suivante ; avant la première, la grille « depuis l'origine » (sites.default_price_per_kwh
+-- et tranches sans version_id)
+CREATE TABLE IF NOT EXISTS site_tariff_versions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  site_id INTEGER NOT NULL,
+  valid_from TEXT NOT NULL,
+  default_price_per_kwh REAL,
+  created_at TEXT DEFAULT (datetime('now')),
+  FOREIGN KEY (site_id) REFERENCES sites(id) ON DELETE CASCADE,
+  UNIQUE (site_id, valid_from)
+);
+
+CREATE TABLE IF NOT EXISTS site_tariff_periods (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  site_id INTEGER NOT NULL,
+  label TEXT,
+  days TEXT NOT NULL DEFAULT '1,2,3,4,5,6,7',
+  start_time TEXT NOT NULL,
+  end_time TEXT NOT NULL,
+  price_per_kwh REAL NOT NULL,
+  version_id INTEGER REFERENCES site_tariff_versions(id) ON DELETE CASCADE,
+  FOREIGN KEY (site_id) REFERENCES sites(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_site_tariff_periods_site ON site_tariff_periods(site_id);
 
 CREATE TABLE IF NOT EXISTS users (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -19,7 +50,8 @@ CREATE TABLE IF NOT EXISTS users (
   ntif_pushuser TEXT DEFAULT NULL,
   ntif_pushtokn TEXT DEFAULT NULL,
   created_at TEXT DEFAULT (datetime('now')),
-  last_login TEXT DEFAULT NULL
+  last_login TEXT DEFAULT NULL,
+  disabled_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS user_sites (
@@ -80,6 +112,7 @@ CREATE TABLE IF NOT EXISTS chargepoints (
   feat_smartcharging INTEGER DEFAULT 0,
   has_connector0 INTEGER DEFAULT 0,
   initialized INTEGER DEFAULT 0,
+  archived_at TEXT,
   created_at TEXT DEFAULT (datetime('now')),
   FOREIGN KEY (site_id) REFERENCES sites(id) ON DELETE SET NULL
 );
@@ -156,11 +189,12 @@ CREATE TABLE IF NOT EXISTS chargepoint_init_variables (
   component   TEXT NOT NULL,                    -- nom du composant OCPP 2.0.1
   variable    TEXT NOT NULL,                    -- nom de la variable
   attribute   TEXT NOT NULL DEFAULT 'Actual',   -- Actual | Target | MinSet | MaxSet
+  instance    TEXT NOT NULL DEFAULT '',         -- instance de la variable ('' = aucune)
   value       TEXT NOT NULL,
   enabled     INTEGER NOT NULL DEFAULT 1,
   created_at  TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at  TEXT NOT NULL DEFAULT (datetime('now')),
-  UNIQUE (component, variable, attribute)
+  UNIQUE (component, variable, attribute, instance)
 );
 
 CREATE TABLE IF NOT EXISTS charging_profiles (
@@ -196,9 +230,16 @@ CREATE TABLE IF NOT EXISTS reservations (
   created_by INTEGER REFERENCES users(id) ON DELETE SET NULL
 );
 
+-- transaction_id : généré par le CSMS en 1.6, par la borne en 2.0.1 (unique pour cette borne
+-- seulement) → unicité par (chargepoint_id, transaction_id).
+-- status : Active | Completed | Rejected (démarrage refusé par le CSMS : énergie gardée, jamais facturée)
+-- closed_by : station (arrêt envoyé par la borne) | server (clôture heuristique du serveur,
+-- corrigeable par l'arrêt réel de la borne) | NULL (en cours ou antérieure à la migration 010)
+-- site_id / user_id / user_name / tag_category : figés au démarrage (site de la borne, titulaire
+-- et catégorie du badge), sans clé étrangère pour survivre aux suppressions (migration 013)
 CREATE TABLE IF NOT EXISTS transactions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  transaction_id TEXT(36) UNIQUE,
+  transaction_id TEXT(36),
   chargepoint_id INTEGER NOT NULL,
   evse_id INTEGER, -- référence EVSE 2.0.1
   connector_id INTEGER NOT NULL,
@@ -214,11 +255,53 @@ CREATE TABLE IF NOT EXISTS transactions (
   status TEXT DEFAULT 'Active',
   power INTEGER,
   energy INTEGER,
+  cost REAL,
+  cost_currency TEXT,
+  cost_details TEXT,
+  closed_by TEXT CHECK (closed_by IN ('station', 'server')),
+  site_id INTEGER,
+  user_id INTEGER,
+  user_name TEXT,
+  tag_category TEXT CHECK (tag_category IN ('pro', 'perso')),
+  UNIQUE (chargepoint_id, transaction_id),
   FOREIGN KEY (chargepoint_id) REFERENCES chargepoints(id) ON DELETE CASCADE
 );
+CREATE INDEX IF NOT EXISTS idx_transactions_cp_status ON transactions(chargepoint_id, status);
+CREATE INDEX IF NOT EXISTS idx_transactions_site ON transactions(site_id, start_time);
+CREATE INDEX IF NOT EXISTS idx_transactions_user ON transactions(user_id, start_time);
+
+-- Journal des corrections d'une session (migration 014) : badge corrigé ou coût recalculé
+-- après un tarif saisi en retard ; instantané avant / après pour les régularisations
+CREATE TABLE IF NOT EXISTS transaction_corrections (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  transaction_id INTEGER NOT NULL,
+  site_id INTEGER,
+  kind TEXT NOT NULL CHECK (kind IN ('badge', 'tariff')),
+  reason TEXT,
+  author_id INTEGER,
+  author_name TEXT,
+  old_id_tag TEXT,
+  new_id_tag TEXT,
+  old_user_id INTEGER,
+  new_user_id INTEGER,
+  old_user_name TEXT,
+  new_user_name TEXT,
+  old_category TEXT,
+  new_category TEXT,
+  old_cost REAL,
+  new_cost REAL,
+  old_currency TEXT,
+  new_currency TEXT,
+  energy_wh INTEGER,
+  created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  FOREIGN KEY (transaction_id) REFERENCES transactions(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_tx_corrections_tx ON transaction_corrections(transaction_id);
+CREATE INDEX IF NOT EXISTS idx_tx_corrections_site ON transaction_corrections(site_id, created_at);
 
 CREATE TABLE IF NOT EXISTS transactions_values (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
+  chargepoint_id INTEGER NOT NULL,
   transaction_id TEXT(36) NOT NULL,
   energie TEXT,
   courant TEXT,
@@ -226,7 +309,9 @@ CREATE TABLE IF NOT EXISTS transactions_values (
   temperature TEXT,
   tension TEXT,
   frequence TEXT,
-  FOREIGN KEY (transaction_id) REFERENCES transactions(transaction_id) ON DELETE CASCADE
+  UNIQUE (chargepoint_id, transaction_id),
+  FOREIGN KEY (chargepoint_id, transaction_id)
+    REFERENCES transactions(chargepoint_id, transaction_id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS ocpp_messages (
@@ -250,6 +335,7 @@ CREATE TABLE IF NOT EXISTS id_tags (
   active INTEGER (1) DEFAULT 1 CHECK (active IN (0, 1)),
   expiry_date TEXT,
   description TEXT,
+  category TEXT NOT NULL DEFAULT 'perso' CHECK (category IN ('pro', 'perso')), -- pro = remboursable
   created_at TEXT DEFAULT (datetime('now')),
   FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE SET NULL,
   FOREIGN KEY (site_id) REFERENCES sites (id) ON DELETE SET NULL
@@ -322,6 +408,18 @@ CREATE TABLE IF NOT EXISTS error_events (
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- Dictionnaire des codes d'erreur fournisseur : clé fabricant + modèle ('' = tous les modèles)
+CREATE TABLE IF NOT EXISTS vendor_error_codes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  vendor TEXT NOT NULL COLLATE NOCASE,
+  model TEXT NOT NULL DEFAULT '' COLLATE NOCASE,
+  code TEXT NOT NULL COLLATE NOCASE,
+  label TEXT NOT NULL,
+  details TEXT,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (vendor, model, code)
+);
+
 CREATE UNIQUE INDEX IF NOT EXISTS idx_connectors_unique ON connectors(chargepoint_id, COALESCE(evse_id, 0), connector_id);
 CREATE INDEX IF NOT EXISTS idx_user_token ON users_password_resets(token);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_id_tag_site ON id_tags(id_tag, COALESCE(site_id, 0));
@@ -349,6 +447,8 @@ INSERT OR IGNORE INTO chargepoint_init_config (key, value, enabled) VALUES
   ('MeterValuesSampledData', 'Energy.Active.Import.Register,Power.Active.Import', 0),
   ('ClockAlignedDataInterval', '0', 0),
   ('LocalPreAuthorize', 'true', 0),
+  -- Démarrages à distance sans Authorize préalable (badges générés ADMIN / MGR-x / WEB-x)
+  ('AuthorizeRemoteTxRequests', 'false', 1),
   ('AllowOfflineTxForUnknownId', 'false', 0),
   ('MinimumStatusDuration', '0', 0),
   ('ResetRetries', '3', 0),
@@ -358,9 +458,7 @@ INSERT OR IGNORE INTO chargepoint_init_variables (component, variable, value, en
   ('OCPPCommCtrlr', 'HeartbeatInterval',       '600', 1),   -- secondes (0 = utiliser intervalle réseau)
   ('OCPPCommCtrlr', 'WebSocketPingInterval',   '60', 0),    -- secondes
   ('OCPPCommCtrlr', 'ResetRetries',            '3', 0),
-  ('OCPPCommCtrlr', 'MessageTimeout',          '30', 0),    -- secondes
-  ('OCPPCommCtrlr', 'MessageAttempts',         '3', 0),     -- was TransactionMessageAttempts
-  ('OCPPCommCtrlr', 'MessageAttemptInterval',  '60', 0),    -- was TransactionMessageRetryInterval
+  -- (MessageTimeout, MessageAttempts, MessageAttemptInterval : variables à instance, voir plus bas)
   -- TxCtrlr — Gestion des transactions
   ('TxCtrlr', 'EVConnectionTimeOut',           '60', 0),    -- secondes, was ConnectionTimeOut
   ('TxCtrlr', 'StopTxOnEVSideDisconnect',      'true', 0),  -- was StopTransactionOnEVSideDisconnect
@@ -369,14 +467,15 @@ INSERT OR IGNORE INTO chargepoint_init_variables (component, variable, value, en
   ('TxCtrlr', 'TxStopPoint',                   'EVConnected', 0),
   ('TxCtrlr', 'MaxEnergyOnInvalidId',          '0', 0),     -- Wh, 0 = désactivé
   -- SampledDataCtrlr — Mesures périodiques
-  ('SampledDataCtrlr', 'SampledDataEnabled',              'true', 0),
-  ('SampledDataCtrlr', 'SampledDataTxUpdatedInterval',    '60', 0),   -- secondes, was MeterValueSampleInterval
-  ('SampledDataCtrlr', 'SampledDataTxUpdatedMeasurands',  'Energy.Active.Import.Register,Power.Active.Import', 0),
-  ('SampledDataCtrlr', 'SampledDataTxStartedMeasurands',  '', 0),
-  ('SampledDataCtrlr', 'SampledDataTxEndedMeasurands',    'Energy.Active.Import.Register', 0),
-  ('SampledDataCtrlr', 'SampledDataAlignedDataInterval',  '0', 0),    -- was ClockAlignedDataInterval
+  ('SampledDataCtrlr', 'Enabled',              'true', 0),
+  ('SampledDataCtrlr', 'TxUpdatedInterval',    '60', 0),   -- secondes, was MeterValueSampleInterval
+  ('SampledDataCtrlr', 'TxUpdatedMeasurands',  'Energy.Active.Import.Register,Power.Active.Import', 0),
+  ('SampledDataCtrlr', 'TxStartedMeasurands',  '', 0),
+  ('SampledDataCtrlr', 'TxEndedMeasurands',    'Energy.Active.Import.Register', 0),
+  -- AlignedDataCtrlr — Mesures alignées sur l'horloge
+  ('AlignedDataCtrlr', 'Interval',             '0', 0),    -- secondes, was ClockAlignedDataInterval
   -- AuthCtrlr — Autorisation
-  ('AuthCtrlr', 'AuthorizeRemoteStart',        'false', 0),
+  ('AuthCtrlr', 'AuthorizeRemoteStart',        'false', 1),  -- badges générés : pas d'Authorize préalable
   ('AuthCtrlr', 'LocalAuthorizeOffline',       'true', 0),
   ('AuthCtrlr', 'LocalPreAuthorize',           'true', 0),  -- was LocalPreAuthorize
   ('AuthCtrlr', 'OfflineTxForUnknownIdEnabled','false', 0), -- was AllowOfflineTxForUnknownId
@@ -385,14 +484,18 @@ INSERT OR IGNORE INTO chargepoint_init_variables (component, variable, value, en
   ('LocalAuthListCtrlr', 'Enabled',            'false', 0), -- was LocalAuthListEnabled
   -- ClockCtrlr — Horloge
   ('ClockCtrlr', 'TimeSource',                 'Heartbeat', 0),
-  ('ClockCtrlr', 'TimeOffset',                 'UTC+0', 0),
+  ('ClockCtrlr', 'TimeOffset',                 '+00:00', 0), -- décalage RFC 3339
   -- ReservationCtrlr — Réservations
   ('ReservationCtrlr', 'Enabled',              'false', 0),
   ('ReservationCtrlr', 'NonEvseSpecific',       'false', 0),
-  ('ReservationCtrlr', 'ReservationTimeOut',    '60', 0),    -- secondes
   -- SmartChargingCtrlr — Smart charging
   ('SmartChargingCtrlr', 'Enabled',            'false', 0),
   ('SmartChargingCtrlr', 'PeriodsPerSchedule', '3', 0),
   ('SmartChargingCtrlr', 'Phases3to1',         'false', 0),
   -- DisplayMessageCtrlr — Messages affichés
   ('DisplayMessageCtrlr', 'Enabled',           'false', 0);
+-- Variables qui n'existent qu'avec une instance (Device Model 2.0.1)
+INSERT OR IGNORE INTO chargepoint_init_variables (component, variable, instance, value, enabled) VALUES
+  ('OCPPCommCtrlr', 'MessageTimeout',          'Default',          '30', 0),  -- secondes
+  ('OCPPCommCtrlr', 'MessageAttempts',         'TransactionEvent', '3', 0),   -- was TransactionMessageAttempts
+  ('OCPPCommCtrlr', 'MessageAttemptInterval',  'TransactionEvent', '60', 0);  -- was TransactionMessageRetryInterval

@@ -1,3 +1,9 @@
+const { toIsoDateTime } = require('./chargingProfiles');
+
+// Date-time OCPP complet (ex. 2026-11-22T10:00:00Z) : une date seule ou sans fuseau est
+// normalisée (un « date-time » incomplet est refusé par la validation stricte des bornes)
+const isoDateTimeSanitizer = { customSanitizer: { options: (v) => toIsoDateTime(v) } };
+
 const User = {
   useremail: {
     in: ['body'],
@@ -51,7 +57,7 @@ const Site = {
   name: {
     in: ['body'],
     matches: { options: /^[a-zA-ZÀ-Ÿ0-9-_,.' ]*$/ },
-    isLength: { options: { min: 5, max: 75 } },
+    isLength: { options: { min: 3, max: 75 } },
     trim: true,
     errorMessage: 'VALIDATION_SITE_NAME',
   },
@@ -62,6 +68,14 @@ const Site = {
     isLength: { options: { min: 5, max: 255 } },
     trim: true,
     errorMessage: 'VALIDATION_SITE_ADDRESS',
+  },
+  // Badge web automatique autorisé sur ce site (absent = inchangé, autorisé à la création)
+  auto_web_badge: {
+    in: ['body'],
+    optional: true,
+    isIn: { options: [['0', '1']] },
+    toInt: true,
+    errorMessage: 'VALIDATION_SITE_AUTO_WEB_BADGE',
   },
 };
 
@@ -95,7 +109,8 @@ const ChargePoint = {
     in: ['body'],
     optional: { options: { nullable: true } },
     matches: { options: /^[a-zA-Z0-9]*$/ },
-    isLength: { options: { min: 8, max: 16 } },
+    // 8-40 : plage couvrant les deux versions (minimum OCPP 1.6 = 8, maximum OCPP 2.0.1 = 40) ; OCPP 2.0.1 impose 16 minimum (A00.FR.205), indiqué en aide dans l'UI
+    isLength: { options: { min: 8, max: 40 } },
     trim: true,
     errorMessage: 'VALIDATION_CHARGEPOINT_PASSWORD',
   },
@@ -190,6 +205,12 @@ const IdTag = {
     errorMessage: 'VALIDATION_IDTAG_EXPIRY_DATE',
   },
   active: { in: ['body'], optional: true, isInt: true, isIn: { options: [[0, 1]] } },
+  category: {
+    in: ['body'],
+    optional: true,
+    isIn: { options: [['pro', 'perso']] },
+    errorMessage: 'VALIDATION_IDTAG_CATEGORY',
+  },
 };
 
 const UserProfile = {
@@ -299,15 +320,6 @@ const IdParam = {
   id: { in: ['params'], isInt: { options: { gt: 0 } }, toInt: true, errorMessage: 'VALIDATION_ID' },
 };
 
-const TransactionIdParam = {
-  transactionId: {
-    in: ['params'],
-    trim: true,
-    notEmpty: true,
-    errorMessage: 'VALIDATION_TRANSACTION_ID',
-  },
-};
-
 const SiteIdParam = {
   siteId: {
     in: ['params'],
@@ -332,11 +344,39 @@ const SiteUserParams = {
   },
 };
 
+// Rôle global : admin ou user (la base refuse tout autre valeur). « manager » est un rôle de
+// site (user_sites.role), jamais un rôle global.
 const UserRole = {
   role: {
     in: ['body'],
-    isIn: { options: [['admin', 'manager', 'user']] },
+    isIn: { options: [['admin', 'user']] },
     errorMessage: 'VALIDATION_USER_ROLE',
+  },
+};
+
+// Correction du badge d'une session : badge choisi + motif obligatoire (tracé)
+const BadgeCorrection = {
+  id_tag_id: {
+    in: ['body'],
+    isInt: { options: { gt: 0 } },
+    toInt: true,
+    errorMessage: 'VALIDATION_CORRECTION_TAG',
+  },
+  reason: {
+    in: ['body'],
+    isString: true,
+    trim: true,
+    isLength: { options: { min: 3, max: 500 } },
+    errorMessage: 'VALIDATION_CORRECTION_REASON',
+  },
+};
+
+const UserDisabled = {
+  disabled: {
+    in: ['body'],
+    isBoolean: { options: { strict: true } },
+    toBoolean: true,
+    errorMessage: 'VALIDATION_USER_DISABLED',
   },
 };
 
@@ -392,6 +432,37 @@ const StartCharge = {
     toInt: true,
     errorMessage: 'VALIDATION_CONNECTOR_ID',
   },
+  // OCPP 2.0.1 : EVSE ciblé (les connectorId sont numérotés par EVSE)
+  evse_id: {
+    in: ['body'],
+    optional: { options: { nullable: true } },
+    isInt: { options: { gt: 0 } },
+    toInt: true,
+    errorMessage: 'VALIDATION_EVSE_ID',
+  },
+};
+
+// Démarrage depuis le site web par un utilisateur : badge choisi parmi ses badges valides
+// (obligatoire quand il en a plusieurs — voir GET /user/start-charge/id-tags)
+const UserStartCharge = {
+  ...StartCharge,
+  id_tag: {
+    in: ['body'],
+    optional: { options: { nullable: true } },
+    isString: true,
+    isLength: { options: { min: 1, max: 36 } },
+    trim: true,
+    errorMessage: 'VALIDATION_ID_TAG',
+  },
+};
+
+const UserStartChargeIdTagsQuery = {
+  chargepoint_id: {
+    in: ['query'],
+    isInt: { options: { gt: 0 } },
+    toInt: true,
+    errorMessage: 'VALIDATION_CHARGEPOINT_ID',
+  },
 };
 
 const StopCharge = {
@@ -424,11 +495,25 @@ const TransactionsQuery = {
     toInt: true,
     errorMessage: 'VALIDATION_SITE_ID',
   },
+  // Sessions d'un salarié (export avant suppression de son compte)
+  user_id: {
+    in: ['query'],
+    optional: true,
+    isInt: { options: { gt: 0 } },
+    toInt: true,
+    errorMessage: 'VALIDATION_USER_ID',
+  },
   status: {
     in: ['query'],
     optional: true,
-    isIn: { options: [['Active', 'Completed', 'Stopped', 'Error']] },
+    isIn: { options: [['Active', 'Completed', 'Rejected', 'Stopped', 'Error']] },
     errorMessage: 'VALIDATION_TRANSACTION_STATUS',
+  },
+  category: {
+    in: ['query'],
+    optional: true,
+    isIn: { options: [['pro', 'perso']] },
+    errorMessage: 'VALIDATION_IDTAG_CATEGORY',
   },
   from: { in: ['query'], optional: true, isISO8601: true, errorMessage: 'VALIDATION_DATE_FROM' },
   to: { in: ['query'], optional: true, isISO8601: true, errorMessage: 'VALIDATION_DATE_TO' },
@@ -453,12 +538,37 @@ const TransactionsQuery = {
   },
 };
 
+// Export « remboursement » : agrégat par site puis par salarié
+const ReimbursementQuery = {
+  site_id: {
+    in: ['query'],
+    optional: true,
+    isInt: { options: { gt: 0 } },
+    toInt: true,
+    errorMessage: 'VALIDATION_SITE_ID',
+  },
+  category: {
+    in: ['query'],
+    optional: true,
+    isIn: { options: [['pro', 'perso']] },
+    errorMessage: 'VALIDATION_IDTAG_CATEGORY',
+  },
+  from: { in: ['query'], optional: true, isISO8601: true, errorMessage: 'VALIDATION_DATE_FROM' },
+  to: { in: ['query'], optional: true, isISO8601: true, errorMessage: 'VALIDATION_DATE_TO' },
+};
+
 const UserTransactionsQuery = {
   status: {
     in: ['query'],
     optional: true,
-    isIn: { options: [['Active', 'Completed', 'Stopped', 'Error']] },
+    isIn: { options: [['Active', 'Completed', 'Rejected', 'Stopped', 'Error']] },
     errorMessage: 'VALIDATION_TRANSACTION_STATUS',
+  },
+  category: {
+    in: ['query'],
+    optional: true,
+    isIn: { options: [['pro', 'perso']] },
+    errorMessage: 'VALIDATION_IDTAG_CATEGORY',
   },
   from: { in: ['query'], optional: true, isISO8601: true, errorMessage: 'VALIDATION_DATE_FROM' },
   to: { in: ['query'], optional: true, isISO8601: true, errorMessage: 'VALIDATION_DATE_TO' },
@@ -544,6 +654,17 @@ const OcppMessagesQuery = {
       },
     },
   },
+  before: {
+    in: ['query'],
+    optional: true,
+    custom: {
+      options: (v) => {
+        if (/^\d{4}-\d{2}-\d{2}$/.test(v) || /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(v))
+          return true;
+        throw new Error('VALIDATION_BEFORE');
+      },
+    },
+  },
 };
 
 const IdTagEventsQuery = {
@@ -602,6 +723,12 @@ const ErrorEventsQuery = {
     },
     errorMessage: 'VALIDATION_EVENT_TYPE',
   },
+  level: {
+    in: ['query'],
+    optional: true,
+    isIn: { options: [['blocking', 'warning']] },
+    errorMessage: 'VALIDATION_ERROR_LEVEL',
+  },
   ocpp_version: {
     in: ['query'],
     optional: true,
@@ -641,35 +768,78 @@ const ErrorEventsQuery = {
   },
 };
 
+// ── Dictionnaire des codes d'erreur fournisseur ──
+// Fabricant / modèle tels que reçus dans le BootNotification (CiString20 en 1.6, 50 en 2.0.1) ;
+// modèle vide = tous les modèles du fabricant
+const vendorField = (location) => ({
+  in: [location],
+  isString: true,
+  trim: true,
+  isLength: { options: { min: 1, max: 50 } },
+  errorMessage: 'VALIDATION_VENDOR',
+});
+const modelField = (location) => ({
+  in: [location],
+  optional: true,
+  isString: true,
+  trim: true,
+  isLength: { options: { max: 50 } },
+  errorMessage: 'VALIDATION_MODEL',
+});
+
+const VendorErrorCodesQuery = {
+  vendor: vendorField('query'),
+  model: modelField('query'),
+};
+
+const VendorErrorCodesImportQuery = {
+  vendor: vendorField('query'),
+  model: modelField('query'),
+  mode: {
+    in: ['query'],
+    optional: true,
+    isIn: { options: [['merge', 'replace']] },
+    errorMessage: 'VALIDATION_IMPORT_MODE',
+  },
+};
+
+const VendorErrorCodeFields = {
+  code: {
+    in: ['body'],
+    isString: true,
+    trim: true,
+    isLength: { options: { min: 1, max: 50 } },
+    errorMessage: 'VALIDATION_VENDOR_CODE',
+  },
+  label: {
+    in: ['body'],
+    isString: true,
+    trim: true,
+    isLength: { options: { min: 1, max: 500 } },
+    errorMessage: 'VALIDATION_VENDOR_CODE_LABEL',
+  },
+  details: {
+    in: ['body'],
+    optional: { options: { values: 'null' } },
+    isString: true,
+    trim: true,
+    isLength: { options: { max: 2000 } },
+    errorMessage: 'VALIDATION_VENDOR_CODE_DETAILS',
+  },
+};
+
+const VendorErrorCode = {
+  vendor: vendorField('body'),
+  model: modelField('body'),
+  ...VendorErrorCodeFields,
+};
+
 const OcppCommand = {
   method: {
     in: ['body'],
-    isIn: {
-      options: [
-        [
-          'CancelReservation',
-          'ChangeAvailability',
-          'ChangeConfiguration',
-          'ClearCache',
-          'ClearChargingProfile',
-          'DataTransfer',
-          'GetCompositeSchedule',
-          'GetConfiguration',
-          'GetDiagnostics',
-          'GetLog',
-          'GetLocalListVersion',
-          'RemoteStartTransaction',
-          'RemoteStopTransaction',
-          'ReserveNow',
-          'Reset',
-          'SendLocalList',
-          'SetChargingProfile',
-          'TriggerMessage',
-          'UnlockConnector',
-          'UpdateFirmware',
-        ],
-      ],
-    },
+    isString: true,
+    isLength: { options: { min: 1, max: 64 } },
+    matches: { options: /^[A-Za-z][A-Za-z0-9]*$/ },
     errorMessage: 'VALIDATION_OCPP_METHOD',
   },
   params: { in: ['body'], optional: true, isObject: true, errorMessage: 'VALIDATION_OCPP_PARAMS' },
@@ -760,6 +930,16 @@ const InitVariable = {
     isBoolean: true,
     toBoolean: true,
     optional: { options: { nullable: true } },
+  },
+  // Instance de la variable dans le Device Model (ex. MessageTimeout « Default ») ; vide = aucune
+  instance: {
+    in: ['body'],
+    optional: { options: { values: 'falsy' } },
+    isString: true,
+    trim: true,
+    isLength: { options: { min: 0, max: 50 } },
+    matches: { options: OCPP_VAR_NAME_REGEX },
+    errorMessage: 'VALIDATION_VARIABLE_INSTANCE',
   },
 };
 
@@ -889,13 +1069,23 @@ const CreateChargingProfile = {
     in: ['body'],
     optional: { options: { nullable: true } },
     isISO8601: true,
+    ...isoDateTimeSanitizer,
     errorMessage: 'VALIDATION_DATE_FROM',
   },
   valid_to: {
     in: ['body'],
     optional: { options: { nullable: true } },
     isISO8601: true,
+    ...isoDateTimeSanitizer,
     errorMessage: 'VALIDATION_DATE_TO',
+  },
+  // Ancrage du calendrier des profils Absolute / Recurring (défaut calculé côté serveur)
+  start_schedule: {
+    in: ['body'],
+    optional: { options: { nullable: true } },
+    isISO8601: true,
+    ...isoDateTimeSanitizer,
+    errorMessage: 'VALIDATION_START_SCHEDULE',
   },
   charging_rate_unit: {
     in: ['body'],
@@ -996,6 +1186,7 @@ const CreateReservation = {
   expiry_date: {
     in: ['body'],
     isISO8601: true,
+    ...isoDateTimeSanitizer,
     errorMessage: 'VALIDATION_EXPIRY_DATE',
   },
 };
@@ -1020,6 +1211,62 @@ const EvseDetails = {
   },
 };
 
+function isValidAdminCleanupDate(v) {
+  return /^\d{4}-\d{2}-\d{2}$/.test(v) || /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(v);
+}
+
+const AdminCleanupBeforeRequired = {
+  before: {
+    in: ['body'],
+    custom: {
+      options: (v) => {
+        if (typeof v === 'string' && isValidAdminCleanupDate(v)) return true;
+        throw new Error('VALIDATION_BEFORE');
+      },
+    },
+  },
+};
+
+const AdminCleanupBeforeOptional = {
+  before: {
+    in: ['body'],
+    optional: true,
+    custom: {
+      options: (v) => {
+        if (v == null || (typeof v === 'string' && isValidAdminCleanupDate(v))) return true;
+        throw new Error('VALIDATION_BEFORE');
+      },
+    },
+  },
+};
+
+const AdminNotificationLogCleanupQuery = {
+  before: {
+    in: ['query'],
+    custom: {
+      options: (v) => {
+        if (typeof v === 'string' && isValidAdminCleanupDate(v)) return true;
+        throw new Error('VALIDATION_BEFORE');
+      },
+    },
+  },
+};
+
+const AdminChargepointsCompareQuery = {
+  ids: {
+    in: ['query'],
+    custom: {
+      options: (v) => {
+        if (typeof v !== 'string') throw new Error('VALIDATION_IDS');
+        const parts = v.split(',');
+        if (parts.length < 2 || parts.length > 4) throw new Error('VALIDATION_IDS');
+        if (!parts.every((p) => /^\d+$/.test(p))) throw new Error('VALIDATION_IDS');
+        return true;
+      },
+    },
+  },
+};
+
 module.exports = {
   User,
   UserUpdate,
@@ -1036,19 +1283,27 @@ module.exports = {
   ResendSetupPassword,
   Login,
   IdParam,
-  TransactionIdParam,
   SiteIdParam,
   SiteUserParams,
   UserRole,
+  UserDisabled,
+  BadgeCorrection,
   UserSitesAssignment,
   SiteUserPatch,
   StartCharge,
+  UserStartCharge,
+  UserStartChargeIdTagsQuery,
   StopCharge,
   TransactionsQuery,
+  ReimbursementQuery,
   UserTransactionsQuery,
   OcppMessagesQuery,
   IdTagEventsQuery,
   ErrorEventsQuery,
+  VendorErrorCodesQuery,
+  VendorErrorCodesImportQuery,
+  VendorErrorCode,
+  VendorErrorCodeFields,
   OcppCommand,
   ChargepointConfigUpdate,
   InitConfig,
@@ -1065,4 +1320,8 @@ module.exports = {
   GetCompositeSchedule,
   CreateReservation,
   ReservationIdParam,
+  AdminCleanupBeforeRequired,
+  AdminCleanupBeforeOptional,
+  AdminNotificationLogCleanupQuery,
+  AdminChargepointsCompareQuery,
 };

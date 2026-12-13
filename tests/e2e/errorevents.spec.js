@@ -46,6 +46,33 @@ test.describe('Page Alertes (historique d\'erreurs)', () => {
     await expect(page.locator('[data-onclick="resetErrorEventsFilters()"]')).toBeVisible();
   });
 
+  test('distingue panne borne, panne connecteur et avertissement, avec le statut', async ({ loggedInPage: page }) => {
+    const base = { ocpp_version: '1.6', site_name: 'Site', chargepoint_id: 1, chargepoint_name: 'CP', created_at: '2026-12-04 12:00:00' };
+    const events = [
+      { ...base, id: 3, event_type: 'status_error', connector_id: 0, status: 'Faulted', error_code: 'OtherError', level: 'blocking_cp' },
+      { ...base, id: 2, event_type: 'status_error', connector_id: 1, status: 'Faulted', error_code: 'OtherError', level: 'blocking' },
+      { ...base, id: 1, event_type: 'status_error', connector_id: 1, status: 'Charging', error_code: 'HighTemperature', level: 'warning' },
+    ];
+    const requested = [];
+    await page.route('**/api/error-events*', (route) => {
+      requested.push(new URL(route.request().url()).searchParams.toString());
+      return route.fulfill({ json: events });
+    });
+    await page.locator('#navErrorEvents').click();
+    const rows = page.locator('#pageContent tbody tr');
+    await expect(rows).toHaveCount(3, { timeout: 10000 });
+
+    await expect(rows.nth(0).locator('.badge-red').first()).toHaveText(/panne borne|charge point fault/i);
+    await expect(rows.nth(1).locator('.badge-red').first()).toHaveText(/panne connecteur|connector fault/i);
+    await expect(rows.nth(2).locator('.badge-orange')).toHaveText(/avertissement|warning/i);
+    await expect(rows.nth(2)).toContainText('Charging');
+
+    // Le filtre « Avertissements » envoie level=warning
+    await page.locator('#eeFilterType').selectOption('warning');
+    await expect.poll(() => requested.some((q) => q.includes('level=warning'))).toBe(true);
+    expect(requested.some((q) => q.includes('event_type=warning'))).toBe(false);
+  });
+
   test('les filtres se réinitialisent à chaque ouverture de page', async ({ loggedInPage: page }) => {
     // Aller sur la page, sélectionner un type
     await page.locator('#navErrorEvents').click();

@@ -1,10 +1,12 @@
 const fs = require('fs');
+const os = require('os');
+const path = require('path');
 const { spawn } = require('child_process');
 const express = require('express');
 const crypto = require('crypto');
 const { checkSchema, validationResult, matchedData } = require('express-validator');
 
-const { rateLimit, ipKeyGenerator } = require('express-rate-limit');
+const { createRateLimiters } = require('./rateLimits');
 const passport = require('passport');
 const db = require('./database');
 const {
@@ -12,50 +14,64 @@ const {
   callClient,
   broadcast,
   disconnectChargepoint,
+  closeUiSessions,
   remoteStopTransaction,
   remoteStartTransaction,
-  pendingRemoteStarts,
   pendingChargepoints,
+  refuseUnknownChargepoint,
+  clearUnknownChargepoint,
 } = require('./ocpp-common');
 const { OCPP16_STANDARD_KEYS } = require('./ocpp-server-16');
+const { buildSetVariableData } = require('./ocppVariables');
+const { isGeneratedTag } = require('./remoteStarts');
+const certAuthority = require('./certAuthority');
+const retention = require('./retention');
+const { checkCommandAllowed } = require('./ocppCommandPolicy');
+const { startBlockReason } = require('./chargepointPolicy');
+const { canAccessIdTag, idTagWriteError, canOwnGlobalTag } = require('./idTagPolicy');
+const { createBackupArchive } = require('./backupArchive');
+const { getCertificatesStatus } = require('./certificatesStatus');
+const { getEnvironmentInfo } = require('./systemInfo');
+const {
+  parseErrorCodesCsv,
+  buildErrorCodesCsv,
+  CsvImportError,
+  TEMPLATE_ROWS: CSV_TEMPLATE_ROWS,
+  MAX_BYTES: CSV_MAX_BYTES,
+} = require('./csvImport');
+const { getWssRootCaBundle } = require('./wssRootCa');
 const schema = require('./validationSchema');
 const notifications = require('./notifications');
 const {
   getConfig,
+  getConfigDir,
   getConfigFilePath,
   ENV_OVERRIDES,
   CONFIG_FIELDS,
   deepGet,
-  deepSet,
+  applyConfigEdits,
 } = require('./config');
 const { trad, SUPPORTED_LANGUAGES, i18next } = require('./i18n');
+const tariff = require('./tariff');
+const { withErrorLevel } = require('./errorEvents');
+const { sessionEnergyEntries, withSessionBounds } = require('./txChartPoints');
+const {
+  mapPurpose,
+  normalizeProfileInput,
+  buildSetChargingProfileParams,
+  pushChargingProfiles,
+} = require('./chargingProfiles');
+const { buildTransactionsCsv, buildReimbursementCsv, csvCell } = require('./transactionsCsv');
 const logger = require('./logger').scope('AUTH');
 
 const router = express.Router();
 const config = getConfig();
 const googleAuthEnabled = config.auth?.google?.enabled === true;
 
-// ── Rate limiters ──
-// Global : 100 requêtes / minute par IP pour toute l'API
-const apiLimiter = rateLimit({
-  windowMs: 60 * 1000,
-  max: 100,
-  keyGenerator: ipKeyGenerator,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: 'ERR_TOO_MANY_REQUESTS' },
-});
-router.use(apiLimiter);
-
-// Login : 10 tentatives / 15 min par IP
-const loginLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 10,
-  keyGenerator: ipKeyGenerator,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: 'ERR_TOO_MANY_REQUESTS' },
-});
+// ── Rate limiters (voir rateLimits.js) ──
+const limiters = createRateLimiters();
+router.use(limiters.api);
+const loginLimiter = limiters.login;
 
 // Fonction utilitaire
 function errorResponse(res, status, messageOrCode) {
@@ -157,9 +173,10 @@ function getUserManagedSiteIds(req) {
   return (user.sites || []).filter((s) => s.role === 'manager').map((s) => s.site_id);
 }
 
-// Filtre les données selon les sites de l'utilisateur
+// Filtre les données des pages de gestion sur les sites GÉRÉS par l'utilisateur (un site où il
+// n'est que simple utilisateur n'y apparaît pas)
 function filterBySite(req, data) {
-  const siteIds = getUserSiteIds(req);
+  const siteIds = getUserManagedSiteIds(req);
   if (siteIds === null) return data; // admin
   if (siteIds.length === 0) return [];
   return data.filter((item) => siteIds.includes(item.site_id));
@@ -237,15 +254,7 @@ if (googleAuthEnabled) {
 // ══════════════════════════════════════
 //  PASSWORD RESET
 // ══════════════════════════════════════
-const forgotPasswordLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 5,
-  // Limit by requester IP to avoid targeted account lockout via useremail keying.
-  keyGenerator: ipKeyGenerator,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: 'ERR_TOO_MANY_REQUESTS' },
-});
+const forgotPasswordLimiter = limiters.forgotPassword;
 
 router.post(
   '/auth/forgot-password',
@@ -259,8 +268,9 @@ router.post(
     const { useremail } = matchedData(req);
     const user = db.getUserByEmail(useremail);
 
-    // Réponse identique que l'utilisateur existe ou non (anti-énumération)
-    if (!user) {
+    // Réponse identique que l'utilisateur existe ou non (anti-énumération) ; un compte désactivé
+    // ne reçoit pas de lien (sa connexion reste refusée)
+    if (!user || user.disabled_at) {
       return res.json({ ok: true });
     }
     // Génération du token de réinitialisation et enregistrement dans la base
@@ -306,6 +316,7 @@ router.post(
     const data = matchedData(req);
     const result = db.getUserById(data.userId);
     if (!result) return res.status(404).json({ error: 'ERR_UNKNOWN_USER' });
+    if (result.disabled_at) return res.status(409).json({ error: 'ERR_ACCOUNT_DISABLED' });
     // Vérifier que le manager gère un site de l'utilisateur
     if (req.user.role !== 'admin') {
       const userSiteIds = db.getUserSiteIds(result.id);
@@ -358,6 +369,18 @@ router.get('/ocppsettings', requireManager, (req, res) => {
   });
 });
 
+// Téléchargement du certificat racine WSS (dépannage validation borne) — ressource globale
+// Bundle PEM : rootCaFile + certificats serveur RSA/ECDSA auto-signés (une borne reçoit l'une ou l'autre chaîne)
+router.get('/wss-root-ca', requireManager, (req, res) => {
+  const bundle = getWssRootCaBundle();
+  if (!bundle) {
+    return res.status(404).json({ error: 'ERR_ROOT_CA_NOT_CONFIGURED' });
+  }
+  res.setHeader('Content-Disposition', 'attachment; filename="ocpp-wss-root-ca.crt"');
+  res.setHeader('Content-Type', 'application/x-pem-file');
+  res.send(bundle);
+});
+
 // ══════════════════════════════════════
 //  SITES
 // ══════════════════════════════════════
@@ -386,7 +409,7 @@ router.post('/sites', requireRole('admin'), checkSchema(schema.Site), (req, res)
   }
   const data = matchedData(req);
   try {
-    const site = db.createSite(data.name, data.address);
+    const site = db.createSite(data.name, data.address, data.auto_web_badge ?? 1);
     res.status(201).json(site);
   } catch (e) {
     errorResponse(res, 400, e.message);
@@ -403,8 +426,15 @@ router.put(
       return res.status(400).json({ error: result.array().map((e) => e.msg) });
     }
     const data = matchedData(req);
+    if (siteArchivedError(res, Number(req.params.id))) return;
     try {
-      const site = db.updateSite(Number(req.params.id), data.name, data.address);
+      const site = db.updateSite(
+        Number(req.params.id),
+        data.name,
+        data.address,
+        data.auto_web_badge
+      );
+      if (!site) return res.status(404).json({ error: 'ERR_SITE_NOT_FOUND' });
       res.json(site);
     } catch (e) {
       errorResponse(res, 400, e.message);
@@ -412,10 +442,159 @@ router.put(
   }
 );
 
+// Site archivé : lecture et export seulement (admin et ses managers) ; toute écriture est refusée
+// jusqu'à sa restauration. Répond 409 et retourne true si le site est archivé.
+function siteArchivedError(res, siteId) {
+  const site = siteId ? db.getSiteById(siteId) : null;
+  if (site && site.archived_at) {
+    res.status(409).json({ error: 'ERR_SITE_ARCHIVED' });
+    return true;
+  }
+  return false;
+}
+
+// Certificat client d'une borne retirée (archivage, changement d'identité) : révoqué et effacé
+function revokeChargepointCert(identity, reason) {
+  try {
+    certAuthority.removeClientCertificate(identity, reason);
+  } catch (e) {
+    logger.warn(`Client cert cleanup failed for ${identity}: ${e.message}`);
+  }
+}
+
+function generateChargepointCert(identity) {
+  certAuthority
+    .generateClientCertificate(identity)
+    .catch((e) => logger.warn(`Client cert generation failed for ${identity}: ${e.message}`));
+}
+
+// Suppression définitive : seulement un site sans aucune session (sinon l'archiver)
 router.delete('/sites/:id', requireRole('admin'), ...validateSchema(schema.IdParam), (req, res) => {
-  db.deleteSite(Number(req.params.id));
+  const siteId = Number(req.params.id);
+  if (!db.getSiteById(siteId)) return res.status(404).json({ error: 'ERR_SITE_NOT_FOUND' });
+  const count = db.countSiteSessions(siteId);
+  if (count > 0) return res.status(409).json({ error: 'ERR_SITE_HAS_SESSIONS', count });
+  db.deleteSite(siteId);
   res.json({ ok: true });
 });
+
+// Archivage : site et bornes retirés (connexion OCPP refusée, certificats révoqués), historique
+// conservé et consultable par l'admin et les managers du site
+router.post(
+  '/sites/:id/archive',
+  requireRole('admin'),
+  ...validateSchema(schema.IdParam),
+  (req, res) => {
+    const siteId = Number(req.params.id);
+    const site = db.getSiteById(siteId);
+    if (!site) return res.status(404).json({ error: 'ERR_SITE_NOT_FOUND' });
+    if (site.archived_at) return res.status(409).json({ error: 'ERR_SITE_ARCHIVED' });
+    const cpIds = db.getChargepointsBySite(siteId).map((cp) => cp.id);
+    if (db.countActiveTransactions(cpIds) > 0) {
+      return res.status(409).json({ error: 'ERR_CHARGEPOINT_SESSION_ACTIVE' });
+    }
+    const archived = db.archiveSite(siteId);
+    for (const cp of archived) {
+      disconnectChargepoint(cp.identity, 'archived');
+      revokeChargepointCert(cp.identity, 'chargepoint_archived');
+    }
+    res.json({ ...db.getSiteById(siteId), archived_chargepoints: archived.length });
+  }
+);
+
+router.post(
+  '/sites/:id/restore',
+  requireRole('admin'),
+  ...validateSchema(schema.IdParam),
+  (req, res) => {
+    const siteId = Number(req.params.id);
+    const site = db.getSiteById(siteId);
+    if (!site) return res.status(404).json({ error: 'ERR_SITE_NOT_FOUND' });
+    const restored = db.restoreSite(siteId);
+    for (const cp of restored) generateChargepointCert(cp.identity);
+    res.json({ ...db.getSiteById(siteId), restored_chargepoints: restored.length });
+  }
+);
+
+// ── Tarification du kWh d'un site (managers du site + admin) ──
+function assertSiteManaged(req, res, siteId) {
+  if (req.user.role !== 'admin') {
+    const managedIds = getUserManagedSiteIds(req);
+    if (managedIds !== null && !managedIds.includes(siteId)) {
+      res.status(403).json({ error: 'ERR_SITE_NOT_MANAGED' });
+      return false;
+    }
+  }
+  if (!db.getSiteById(siteId)) {
+    res.status(404).json({ error: 'ERR_SITE_NOT_FOUND' });
+    return false;
+  }
+  return true;
+}
+
+router.get(
+  '/sites/:siteId/tariff',
+  requireManager,
+  ...validateSchema(schema.SiteIdParam),
+  (req, res) => {
+    const siteId = Number(req.params.siteId);
+    if (!assertSiteManaged(req, res, siteId)) return;
+    res.json(db.getSiteTariff(siteId));
+  }
+);
+
+router.put(
+  '/sites/:siteId/tariff',
+  requireManager,
+  ...validateSchema(schema.SiteIdParam),
+  (req, res) => {
+    const siteId = Number(req.params.siteId);
+    if (!assertSiteManaged(req, res, siteId)) return;
+    if (siteArchivedError(res, siteId)) return;
+    const input = tariff.normalizeTariffInput(req.body);
+    if (!input) return res.status(400).json({ error: ['VALIDATION_TARIFF_BODY'] });
+    const { valid, errors } = tariff.validateTariff(input);
+    if (!valid) {
+      return res.status(400).json({
+        error: [...new Set(errors.map((e) => e.code))],
+        details: errors,
+      });
+    }
+    // Un tarif saisi en retard change le coût de sessions déjà clôturées (et peut-être déjà
+    // remboursées) : aperçu (dry_run), puis enregistrement seulement sur confirmation explicite.
+    // Chaque écart est journalisé et ressort en régularisation dans l'export remboursement.
+    const { changes, totals } = db.previewTariffChange(siteId, input);
+    const preview = {
+      count: changes.length,
+      totals,
+      sessions: changes.slice(0, 100).map((c) => ({
+        id: c.id,
+        transaction_id: c.transaction_id,
+        start_time: c.start_time,
+        user_name: c.user_name,
+        tag_category: c.tag_category,
+        old_cost: c.old_cost,
+        old_currency: c.old_currency,
+        new_cost: c.new_cost,
+        new_currency: c.new_currency,
+      })),
+    };
+    if (req.body.dry_run === true) return res.json({ preview });
+    if (changes.length > 0 && req.body.confirm !== true) {
+      return res.status(409).json({ error: 'ERR_TARIFF_RECALC_CONFIRM_REQUIRED', preview });
+    }
+    const { tariff: saved, recalculated } = db.applyTariffChange(siteId, input, {
+      authorId: req.user.id,
+      authorName: req.user.shortname || req.user.useremail,
+    });
+    if (recalculated > 0) {
+      logger.info(
+        `Tariff of site #${siteId} changed by ${req.user.useremail}: ${recalculated} session(s) recalculated`
+      );
+    }
+    res.json({ ...saved, recalculated });
+  }
+);
 
 // ── Utilisateurs d'un site (pour les managers) ──
 router.get(
@@ -464,6 +643,7 @@ router.post(
         return res.status(403).json({ error: 'ERR_SITE_NOT_MANAGED' });
       }
     }
+    if (siteArchivedError(res, siteId)) return;
     // Valider les données
     const result = validationResult(req);
     if (!result.isEmpty()) {
@@ -510,6 +690,7 @@ router.patch(
         return res.status(403).json({ error: 'ERR_SITE_NOT_MANAGED' });
       }
     }
+    if (siteArchivedError(res, siteId)) return;
     const data = matchedData(req);
 
     // Gestion du changement de rôle
@@ -523,12 +704,9 @@ router.patch(
       if (targetUser && targetUser.role === 'admin') {
         return res.status(400).json({ error: 'ERR_CANNOT_CHANGE_ADMIN_SITE_ROLE' });
       }
-      // Interdire de rétrograder le dernier manager du site
-      if (data.role === 'user') {
-        const managerCount = db.countSiteManagers(siteId);
-        if (managerCount <= 1) {
-          return res.status(400).json({ error: 'ERR_LAST_SITE_MANAGER' });
-        }
+      // Interdire de rétrograder le dernier manager (actif) du site
+      if (data.role === 'user' && soleManagerOf(userId, [siteId]).length > 0) {
+        return res.status(400).json({ error: 'ERR_LAST_SITE_MANAGER' });
       }
       db.setUserSiteRole(userId, siteId, data.role);
     }
@@ -570,6 +748,10 @@ router.delete(
         return res.status(403).json({ error: 'ERR_SITE_NOT_MANAGED' });
       }
     }
+    if (siteArchivedError(res, siteId)) return;
+    if (soleManagerOf(userId, [siteId]).length > 0) {
+      return res.status(400).json({ error: 'ERR_LAST_SITE_MANAGER' });
+    }
     db.removeUserFromSite(userId, siteId);
     // Notifier l'utilisateur qu'il a été retiré du site
     const user = db.getUserById(userId);
@@ -584,6 +766,24 @@ router.delete(
 // ══════════════════════════════════════
 //  USERS
 // ══════════════════════════════════════
+// Sites (parmi siteIds, ou tous si null) dont ce compte est le seul manager actif
+function soleManagerOf(userId, siteIds = null) {
+  return db
+    .getSolelyManagedSites(userId)
+    .filter((s) => siteIds === null || siteIds.includes(s.site_id));
+}
+
+function lastManagerError(res, sites) {
+  return res.status(400).json({
+    error: 'ERR_LAST_SITE_MANAGER',
+    params: { sites: sites.map((s) => s.site_name).join(', ') },
+  });
+}
+
+function activeAdminCount() {
+  return db.getAllUsers().filter((u) => u.role === 'admin' && !u.disabled_at).length;
+}
+
 router.get('/users', requireRole('admin'), (req, res) => {
   res.json(db.getAllUsers());
 });
@@ -598,6 +798,9 @@ router.post(
       return res.status(400).json({ error: result.array().map((e) => e.msg) });
     }
     const data = matchedData(req);
+    if (db.isEmailTaken(data.useremail)) {
+      return res.status(409).json({ error: 'ERR_EMAIL_ALREADY_USED' });
+    }
     try {
       const user = db.createUser(data.useremail, data.password, req.body.role, data.shortname);
       res.status(201).json(user);
@@ -621,9 +824,12 @@ router.put(
     try {
       const targetId = Number(req.params.id);
       const target = db.getUserById(targetId);
-      if (target && target.role === 'admin' && data.role === 'user') {
-        const adminCount = db.getAllUsers().filter((u) => u.role === 'admin').length;
-        if (adminCount <= 1) {
+      if (!target) return res.status(404).json({ error: 'ERR_UNKNOWN_USER' });
+      if (data.useremail && db.isEmailTaken(data.useremail, targetId)) {
+        return res.status(409).json({ error: 'ERR_EMAIL_ALREADY_USED' });
+      }
+      if (target.role === 'admin' && data.role === 'user' && !target.disabled_at) {
+        if (activeAdminCount() <= 1) {
           return res.status(403).json({ error: 'ERR_CANNOT_DEMOTE_LAST_ADMIN' });
         }
       }
@@ -635,21 +841,55 @@ router.put(
   }
 );
 
+// Suppression = anonymisation immédiate : les sessions restent, renommées
+// « Supprimé #id » ; les badges sont désactivés et détachés (database.deleteUser)
 router.delete('/users/:id', requireRole('admin'), ...validateSchema(schema.IdParam), (req, res) => {
   const targetId = Number(req.params.id);
   if (targetId === req.user.id) {
     return res.status(403).json({ error: 'ERR_CANNOT_DELETE_SELF' });
   }
   const target = db.getUserById(targetId);
-  if (target && target.role === 'admin') {
-    const adminCount = db.getAllUsers().filter((u) => u.role === 'admin').length;
-    if (adminCount <= 1) {
-      return res.status(403).json({ error: 'ERR_CANNOT_DELETE_LAST_ADMIN' });
-    }
+  if (!target) return res.status(404).json({ error: 'ERR_UNKNOWN_USER' });
+  if (target.role === 'admin' && !target.disabled_at && activeAdminCount() <= 1) {
+    return res.status(403).json({ error: 'ERR_CANNOT_DELETE_LAST_ADMIN' });
   }
-  db.deleteUser(targetId);
+  const sole = soleManagerOf(targetId);
+  if (sole.length > 0) return lastManagerError(res, sole);
+  const label = i18next.t('users.uDeletedUserName', { id: targetId, lng: req.user.langue || 'fr' });
+  db.deleteUser(targetId, label);
+  closeUiSessions(targetId);
   res.json({ ok: true });
 });
+
+// Désactivation (réversible) : connexion et badges suspendus, rien n'est effacé
+router.put(
+  '/users/:id/disabled',
+  requireRole('admin'),
+  ...validateSchema(schema.IdParam, schema.UserDisabled),
+  (req, res) => {
+    const result = validationResult(req);
+    if (!result.isEmpty()) {
+      return res.status(400).json({ error: result.array().map((e) => e.msg) });
+    }
+    const targetId = Number(req.params.id);
+    const disabled = matchedData(req).disabled;
+    const target = db.getUserById(targetId);
+    if (!target) return res.status(404).json({ error: 'ERR_UNKNOWN_USER' });
+    if (disabled) {
+      if (targetId === req.user.id) {
+        return res.status(403).json({ error: 'ERR_CANNOT_DISABLE_SELF' });
+      }
+      if (target.role === 'admin' && !target.disabled_at && activeAdminCount() <= 1) {
+        return res.status(403).json({ error: 'ERR_CANNOT_DISABLE_LAST_ADMIN' });
+      }
+      const sole = soleManagerOf(targetId);
+      if (sole.length > 0) return lastManagerError(res, sole);
+    }
+    const user = db.setUserDisabled(targetId, disabled);
+    if (disabled) closeUiSessions(targetId);
+    res.json(user);
+  }
+);
 
 // ── Sites assignés ──
 router.put(
@@ -662,6 +902,16 @@ router.put(
     if (!user) return res.status(404).json({ error: 'ERR_UNKNOWN_USER' });
     const sites = req.body.sites;
     if (!Array.isArray(sites)) return res.status(400).json({ error: 'ERR_INVALID_SITES' });
+    // Dernier manager : il ne peut perdre ni le site ni son rôle de manager
+    const keptManaged = sites.filter((s) => s.role === 'manager').map((s) => Number(s.site_id));
+    const lost = soleManagerOf(userId).filter((s) => !keptManaged.includes(s.site_id));
+    if (lost.length > 0) return lastManagerError(res, lost);
+    // Pas de nouveau rattachement à un site archivé (les liens existants sont conservés)
+    const currentIds = (user.sites || []).map((s) => s.site_id);
+    for (const s of sites) {
+      const siteId = Number(s.site_id);
+      if (!currentIds.includes(siteId) && siteArchivedError(res, siteId)) return;
+    }
     try {
       db.setUserSites(userId, sites);
       res.json(db.getUserById(userId));
@@ -715,10 +965,11 @@ router.put(
 router.get('/chargepoints', requireManager, (req, res) => {
   let cps = db.getAllChargepoints();
   cps = filterBySite(req, cps);
-  // Ajouter les connecteurs pour chaque CP
+  // Ajouter les connecteurs pour chaque CP (une seule requête groupée, pas de N+1)
+  const connectorsByCp = db.getConnectorsByChargepoints(cps.map((cp) => cp.id));
   cps = cps.map((cp) => ({
     ...cp,
-    connectors: db.getConnectorsByChargepoint(cp.id),
+    connectors: connectorsByCp.get(cp.id) || [],
     online: getConnectedClients().has(cp.identity),
   }));
   res.json(cps);
@@ -743,11 +994,13 @@ router.post(
     const identity = req.params.identity;
     const pending = pendingChargepoints.get(identity);
     if (!pending) return res.status(404).json({ error: 'ERR_NO_PENDING_CHARGEPOINT' });
+    if (siteArchivedError(res, data.site_id)) return;
 
     try {
       const cp = db.createChargepoint(identity, identity, pending.password, 0, data.site_id);
-      pendingChargepoints.delete(identity);
+      clearUnknownChargepoint(identity);
       broadcast('chargepoint_update', cp, cp.site_id ?? null);
+      generateChargepointCert(identity);
       res.json(cp);
     } catch (e) {
       errorResponse(res, 400, e.message);
@@ -763,26 +1016,100 @@ router.delete(
     const identity = req.params.identity;
     if (!pendingChargepoints.has(identity))
       return res.status(404).json({ error: 'ERR_NO_PENDING_CHARGEPOINT' });
-    pendingChargepoints.delete(identity);
+    // Refus mémorisé : ses tentatives suivantes sont rejetées sans revenir en attente
+    refuseUnknownChargepoint(identity);
     res.json({ ok: true });
   }
 );
 
-router.get('/chargepoints/:id', requireManager, ...validateSchema(schema.IdParam), (req, res) => {
-  const cp = db.getChargepointById(Number(req.params.id));
-  if (!cp) return res.status(404).json({ error: 'ERR_CHARGEPOINT_NOT_FOUND' });
-  // Vérifier que le manager gère ce site
-  if (req.user.role !== 'admin') {
-    const managedIds = getUserManagedSiteIds(req);
-    if (managedIds !== null && !managedIds.includes(cp.site_id)) {
-      return res.status(403).json({ error: 'ERR_SITE_NOT_MANAGED' });
+router.get(
+  '/chargepoints/:id',
+  requireManager,
+  ...validateSchema(schema.IdParam),
+  async (req, res) => {
+    const cp = db.getChargepointById(Number(req.params.id));
+    if (!cp) return res.status(404).json({ error: 'ERR_CHARGEPOINT_NOT_FOUND' });
+    // Vérifier que le manager gère ce site
+    if (req.user.role !== 'admin') {
+      const managedIds = getUserManagedSiteIds(req);
+      if (managedIds !== null && !managedIds.includes(cp.site_id)) {
+        return res.status(403).json({ error: 'ERR_SITE_NOT_MANAGED' });
+      }
+    }
+    cp.connectors = db.getConnectorsByChargepoint(cp.id);
+    cp.evses = db.getEvsesByChargepoint(cp.id);
+    // Signification du code fournisseur de la borne (dictionnaire fabricant + modèle)
+    const vendorCode = db.lookupVendorErrorCode(cp.vendor, cp.model, cp.vendor_error_code);
+    cp.vendor_code_label = vendorCode?.label ?? null;
+    cp.vendor_code_details = vendorCode?.details ?? null;
+    cp.online = getConnectedClients().has(cp.identity);
+    cp.hasClientCert = certAuthority.hasClientCert(cp.identity);
+    cp.clientCertExpiresAt = cp.hasClientCert
+      ? await certAuthority.getClientCertExpiry(cp.identity)
+      : null;
+    res.json(cp);
+  }
+);
+
+// Génération / régénération du certificat client mTLS d'une borne (admin uniquement :
+// contrairement au root CA serveur, ce certificat porte une clé privée sensible)
+router.post(
+  '/chargepoints/:id/client-cert',
+  requireRole('admin'),
+  ...validateSchema(schema.IdParam),
+  async (req, res) => {
+    const cp = db.getChargepointById(Number(req.params.id));
+    if (!cp) return res.status(404).json({ error: 'ERR_CHARGEPOINT_NOT_FOUND' });
+    try {
+      const { revokedPrevious } = await certAuthority.generateClientCertificate(cp.identity);
+      // L'ancien certificat est désormais révoqué : une session ouverte avec lui (certificat
+      // possiblement compromis) est coupée sans clore les sessions de charge en cours
+      if (revokedPrevious) disconnectChargepoint(cp.identity, 'cert_revoked');
+      const clientCertExpiresAt = await certAuthority.getClientCertExpiry(cp.identity);
+      res.json({ hasClientCert: true, clientCertExpiresAt });
+    } catch (e) {
+      if (e.message === 'ERR_OPENSSL_UNAVAILABLE') {
+        return res.status(503).json({ error: 'ERR_OPENSSL_UNAVAILABLE' });
+      }
+      errorResponse(res, 500, e.message);
     }
   }
-  cp.connectors = db.getConnectorsByChargepoint(cp.id);
-  cp.evses = db.getEvsesByChargepoint(cp.id);
-  cp.online = getConnectedClients().has(cp.identity);
-  res.json(cp);
-});
+);
+
+// Téléchargement du certificat client mTLS (accessible au gestionnaire du site,
+// comme le root CA WSS : il en a besoin pour déployer le certificat sur la borne)
+router.get(
+  '/chargepoints/:id/client-cert/download',
+  requireManager,
+  ...validateSchema(schema.IdParam),
+  (req, res) => {
+    const cp = db.getChargepointById(Number(req.params.id));
+    if (!cp) return res.status(404).json({ error: 'ERR_CHARGEPOINT_NOT_FOUND' });
+    if (req.user.role !== 'admin') {
+      const managedIds = getUserManagedSiteIds(req);
+      if (managedIds !== null && !managedIds.includes(cp.site_id)) {
+        return res.status(403).json({ error: 'ERR_SITE_NOT_MANAGED' });
+      }
+    }
+    // ?withRoot=1 : ajoute la/les racine(s) serveur au PEM (firmware à emplacement de fichier unique)
+    let rootBundle = null;
+    if (req.query.withRoot === '1') {
+      rootBundle = getWssRootCaBundle();
+      if (!rootBundle) return res.status(404).json({ error: 'ERR_ROOT_CA_NOT_CONFIGURED' });
+    }
+    const pem = certAuthority.getCombinedClientCertPem(cp.identity, rootBundle);
+    if (!pem) return res.status(404).json({ error: 'ERR_CLIENT_CERT_NOT_FOUND' });
+    // Nom distinct selon que la racine serveur est incluse ou non, pour ne pas confondre les deux fichiers
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${cp.identity}-client${rootBundle ? '-with-root' : ''}.pem"`
+    );
+    res.setHeader('Content-Type', 'application/x-pem-file');
+    // Contient la clé privée de la borne : jamais de cache (navigateur, proxy)
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(pem);
+  }
+);
 
 router.put(
   '/chargepoints/:id',
@@ -794,15 +1121,41 @@ router.put(
       return res.status(400).json({ error: result.array().map((e) => e.msg) });
     }
     const data = matchedData(req);
+    // matchedData écarte les champs optionnels à null : on conserve explicitement la
+    // demande de suppression du mot de passe (null) pour la distinguer d'un champ absent
+    if (req.body.password === null) data.password = null;
+    const before = db.getChargepointById(Number(req.params.id));
+    if (!before) return res.status(404).json({ error: 'ERR_CHARGEPOINT_NOT_FOUND' });
+    if (before.archived_at) return res.status(409).json({ error: 'ERR_CHARGEPOINT_ARCHIVED' });
+    const identityChanged = !!data.identity && data.identity !== before.identity;
+    const siteChanged = data.site_id !== undefined && Number(data.site_id) !== before.site_id;
+    // Identité ou site : jamais pendant une session (elle resterait rattachée à l'ancien état)
+    if ((identityChanged || siteChanged) && db.countActiveTransactions(before.id) > 0) {
+      return res.status(409).json({ error: 'ERR_CHARGEPOINT_SESSION_ACTIVE' });
+    }
+    if (siteChanged && siteArchivedError(res, data.site_id)) return;
+    if (identityChanged && db.getChargepointByIdentity(data.identity)) {
+      return res.status(409).json({ error: 'ERR_CHARGEPOINT_IDENTITY_TAKEN' });
+    }
     try {
-      // Récupérer l'état avant mise à jour pour détecter un changement d'autorisation
-      const before = db.getChargepointById(Number(req.params.id));
-      const cp = db.updateChargepoint(Number(req.params.id), data);
-      // Si authorized passe de 1 à 0, déconnecter la borne immédiatement
-      if (before && before.authorized && cp && !cp.authorized) {
+      const cp = db.updateChargepoint(before.id, data);
+      if (identityChanged) {
+        // Remplacement d'une borne ou correction de saisie : l'historique suit (lié à l'id
+        // interne). L'ancienne connexion est coupée et son certificat (CN = ancienne identité)
+        // révoqué ; un nouveau est généré. La borne qui attendait sous la nouvelle identité
+        // n'est plus « en attente ».
+        disconnectChargepoint(before.identity, 'identity_changed');
+        revokeChargepointCert(before.identity, 'identity_changed');
+        generateChargepointCert(cp.identity);
+        clearUnknownChargepoint(cp.identity);
+        // Nouveau matériel : la configuration par défaut lui sera envoyée au premier BootNotification
+        db.resetChargepointInitialized(cp.id);
+        logger.info(`Chargepoint #${cp.id} identity changed: ${before.identity} -> ${cp.identity}`);
+      } else if (before.authorized && !cp.authorized) {
+        // Si authorized passe de 1 à 0, déconnecter la borne immédiatement
         disconnectChargepoint(cp.identity);
       }
-      res.json(cp);
+      res.json({ ...cp, identity_changed: identityChanged });
     } catch (e) {
       errorResponse(res, 400, e.message);
     }
@@ -819,8 +1172,15 @@ router.put(
       return res.status(400).json({ error: result.array().map((e) => e.msg) });
     }
     const data = matchedData(req);
+    const before = db.getChargepointById(Number(req.params.id));
+    if (!before) return res.status(404).json({ error: 'ERR_CHARGEPOINT_NOT_FOUND' });
+    if (before.archived_at) return res.status(409).json({ error: 'ERR_CHARGEPOINT_ARCHIVED' });
+    if (Number(data.site_id) !== before.site_id && db.countActiveTransactions(before.id) > 0) {
+      return res.status(409).json({ error: 'ERR_CHARGEPOINT_SESSION_ACTIVE' });
+    }
+    if (siteArchivedError(res, data.site_id)) return;
     try {
-      const cp = db.assignChargepointToSite(Number(req.params.id), data.site_id);
+      const cp = db.assignChargepointToSite(before.id, data.site_id);
       res.json(cp);
     } catch (e) {
       errorResponse(res, 400, e.message);
@@ -834,6 +1194,11 @@ router.post('/chargepoints', requireRole('admin'), checkSchema(schema.ChargePoin
     return res.status(400).json({ error: result.array().map((e) => e.msg) });
   }
   const data = matchedData(req);
+  if (siteArchivedError(res, data.site_id)) return;
+  // Identité déjà enregistrée, y compris par une borne archivée (identité réservée)
+  if (db.getChargepointByIdentity(data.identity)) {
+    return res.status(409).json({ error: 'ERR_CHARGEPOINT_IDENTITY_TAKEN' });
+  }
   try {
     const cp = db.createChargepoint(
       data.identity,
@@ -842,6 +1207,8 @@ router.post('/chargepoints', requireRole('admin'), checkSchema(schema.ChargePoin
       data.mode,
       data.site_id
     );
+    clearUnknownChargepoint(data.identity);
+    generateChargepointCert(data.identity);
     res.status(201).json(cp);
   } catch (e) {
     errorResponse(res, 400, e.message);
@@ -853,8 +1220,51 @@ router.delete(
   requireRole('admin'),
   ...validateSchema(schema.IdParam),
   (req, res) => {
-    db.deleteChargepoint(Number(req.params.id));
+    const cp = db.getChargepointById(Number(req.params.id));
+    if (!cp) return res.status(404).json({ error: 'ERR_CHARGEPOINT_NOT_FOUND' });
+    // Suppression définitive seulement sans aucune session (elle les effacerait) : sinon archiver
+    const count = db.countChargepointSessions(cp.id);
+    if (count > 0) return res.status(409).json({ error: 'ERR_CHARGEPOINT_HAS_SESSIONS', count });
+    disconnectChargepoint(cp.identity, 'archived');
+    db.deleteChargepoint(cp.id);
+    // Certificat révoqué + clé privée effacée : une identité réutilisée plus tard ne doit pas
+    // hériter d'un certificat encore valide dont l'ancienne borne détient la clé
+    revokeChargepointCert(cp.identity, 'chargepoint_deleted');
     res.json({ ok: true });
+  }
+);
+
+// Archivage : connexion refusée, certificat révoqué, identité réservée, historique conservé
+router.post(
+  '/chargepoints/:id/archive',
+  requireRole('admin'),
+  ...validateSchema(schema.IdParam),
+  (req, res) => {
+    const cp = db.getChargepointById(Number(req.params.id));
+    if (!cp) return res.status(404).json({ error: 'ERR_CHARGEPOINT_NOT_FOUND' });
+    if (cp.archived_at) return res.status(409).json({ error: 'ERR_CHARGEPOINT_ARCHIVED' });
+    if (db.countActiveTransactions(cp.id) > 0) {
+      return res.status(409).json({ error: 'ERR_CHARGEPOINT_SESSION_ACTIVE' });
+    }
+    const archived = db.setChargepointArchived(cp.id, true);
+    disconnectChargepoint(cp.identity, 'archived');
+    revokeChargepointCert(cp.identity, 'chargepoint_archived');
+    res.json(archived);
+  }
+);
+
+router.post(
+  '/chargepoints/:id/restore',
+  requireRole('admin'),
+  ...validateSchema(schema.IdParam),
+  (req, res) => {
+    const cp = db.getChargepointById(Number(req.params.id));
+    if (!cp) return res.status(404).json({ error: 'ERR_CHARGEPOINT_NOT_FOUND' });
+    if (!cp.archived_at) return res.json(cp);
+    if (siteArchivedError(res, cp.site_id)) return;
+    const restored = db.setChargepointArchived(cp.id, false);
+    generateChargepointCert(cp.identity);
+    res.json(restored);
   }
 );
 
@@ -880,6 +1290,16 @@ router.post(
     const method = req.body.method;
     const params = req.body.params || {};
 
+    // Un manager ne dispose que des commandes d'exploitation (Reset, disponibilité…) : toute
+    // autre méthode OCPP (ChangeConfiguration, UpdateFirmware…) est réservée à l'admin
+    const policy = checkCommandAllowed(req.user.role, method, params, getConfig());
+    if (!policy.ok) {
+      logger.warn(
+        `OCPP command ${method} refused for ${req.user.useremail} (role ${req.user.role}) on ${cp.identity}`
+      );
+      return res.status(403).json({ error: policy.error });
+    }
+
     try {
       let callParams = params;
       if (cp.ocpp_version === '2.0.1' && method === 'ChangeAvailability') {
@@ -887,6 +1307,15 @@ router.post(
         const id = evseId ?? connectorId ?? null;
         callParams = { operationalStatus: type };
         if (id != null && id !== 0) callParams.evse = { id };
+      }
+      // GetLog 2.0.1 : requestId obligatoire (entier) et choisi par le CSMS. L'interface ne peut
+      // pas le calculer dans un attribut data-on* (littéraux seulement) : le serveur le fournit
+      if (
+        cp.ocpp_version === '2.0.1' &&
+        method === 'GetLog' &&
+        !Number.isInteger(params.requestId)
+      ) {
+        callParams = { ...params, requestId: Math.floor(Math.random() * 2147483647) };
       }
       const result = await callClient(cp.identity, method, callParams);
       res.json({ result });
@@ -898,8 +1327,6 @@ router.post(
 );
 
 // ── Charging Profiles ──
-const mapPurposeTo201 = (p) => (p === 'ChargePointMaxProfile' ? 'ChargingStationMaxProfile' : p);
-
 router.get(
   '/chargepoints/:id/charging-profiles',
   requireManager,
@@ -933,76 +1360,35 @@ router.post(
     const client = getConnectedClients().get(cp.identity);
     if (!client) return res.status(400).json({ error: 'ERR_CHARGEPOINT_OFFLINE' });
 
-    const {
-      connector_id = 0,
-      stack_level = 0,
-      profile_purpose,
-      profile_kind,
-      recurrency_kind,
-      valid_from,
-      valid_to,
-      charging_rate_unit = 'W',
-      schedule_periods,
-    } = req.body;
+    // Cohérence avec la spec (profil Max sur connecteur 0, recurrencyKind requis pour Recurring)
+    // et complétion de l'ancrage startSchedule : voir chargingProfiles.js
+    const normalized = normalizeProfileInput(req.body);
+    if (normalized.error) return res.status(400).json({ error: normalized.error });
+    const input = normalized.value;
 
     const profile_id = db.getNextProfileId(cp.id);
-    const chargingSchedule = {
-      chargingRateUnit: charging_rate_unit,
-      chargingSchedulePeriod: schedule_periods.map((p) => {
-        const period = { startPeriod: p.startPeriod, limit: p.limit };
-        if (p.numberPhases != null) period.numberPhases = p.numberPhases;
-        return period;
-      }),
-    };
+    const version = cp.ocpp_version === '2.0.1' ? '2.0.1' : '1.6';
 
     const dbId = db.createChargingProfile({
       chargepoint_id: cp.id,
       profile_id,
-      connector_id,
-      stack_level,
-      profile_purpose,
-      profile_kind,
-      recurrency_kind: recurrency_kind || null,
-      valid_from: valid_from || null,
-      valid_to: valid_to || null,
-      charging_rate_unit,
-      schedule_json: chargingSchedule,
+      connector_id: input.connector_id,
+      stack_level: input.stack_level,
+      profile_purpose: input.profile_purpose,
+      profile_kind: input.profile_kind,
+      recurrency_kind: input.recurrency_kind,
+      valid_from: input.valid_from,
+      valid_to: input.valid_to,
+      charging_rate_unit: input.charging_rate_unit,
+      schedule_json: input.schedule,
     });
 
-    const csChargingProfiles = {
-      chargingProfileId: profile_id,
-      stackLevel: stack_level,
-      chargingProfilePurpose: profile_purpose,
-      chargingProfileKind: profile_kind,
-      chargingSchedule,
-    };
-    if (recurrency_kind) csChargingProfiles.recurrencyKind = recurrency_kind;
-    if (valid_from) csChargingProfiles.validFrom = valid_from;
-    if (valid_to) csChargingProfiles.validTo = valid_to;
-
     try {
-      let result;
-      if (cp.ocpp_version === '2.0.1') {
-        const chargingProfile201 = {
-          id: profile_id,
-          stackLevel: stack_level,
-          chargingProfilePurpose: mapPurposeTo201(profile_purpose),
-          chargingProfileKind: profile_kind,
-          chargingSchedule: [{ id: 1, ...chargingSchedule }],
-        };
-        if (recurrency_kind) chargingProfile201.recurrencyKind = recurrency_kind;
-        if (valid_from) chargingProfile201.validFrom = valid_from;
-        if (valid_to) chargingProfile201.validTo = valid_to;
-        result = await callClient(cp.identity, 'SetChargingProfile', {
-          evseId: connector_id,
-          chargingProfile: chargingProfile201,
-        });
-      } else {
-        result = await callClient(cp.identity, 'SetChargingProfile', {
-          connectorId: connector_id,
-          csChargingProfiles,
-        });
-      }
+      const result = await callClient(
+        cp.identity,
+        'SetChargingProfile',
+        buildSetChargingProfileParams(version, { ...input, profile_id })
+      );
       const status = result?.status ?? 'Rejected';
       db.updateChargingProfileStatus(dbId, status);
       broadcast('charging_profile_updated', { chargepoint_id: cp.id }, cp.site_id ?? null);
@@ -1037,19 +1423,23 @@ router.post(
       if (profile_id != null) ocppParams.chargingProfileId = profile_id;
       const criteria = {};
       if (connector_id != null) criteria.evseId = connector_id;
-      if (profile_purpose) criteria.chargingProfilePurpose = mapPurposeTo201(profile_purpose);
+      if (profile_purpose) {
+        criteria.chargingProfilePurpose = mapPurpose('2.0.1', profile_purpose);
+      }
       if (stack_level != null) criteria.stackLevel = stack_level;
       if (Object.keys(criteria).length > 0) ocppParams.chargingProfileCriteria = criteria;
     } else {
       if (profile_id != null) ocppParams.id = profile_id;
       if (connector_id != null) ocppParams.connectorId = connector_id;
-      if (profile_purpose) ocppParams.chargingProfilePurpose = profile_purpose;
+      if (profile_purpose) ocppParams.chargingProfilePurpose = mapPurpose('1.6', profile_purpose);
       if (stack_level != null) ocppParams.stackLevel = stack_level;
     }
 
     try {
       const result = await callClient(cp.identity, 'ClearChargingProfile', ocppParams);
-      if (result?.status === 'Accepted') {
+      // « Unknown » = aucun profil ne correspond côté borne (ex. perdu au redémarrage) : les
+      // lignes correspondantes de la base sont périmées et doivent pouvoir être supprimées
+      if (result?.status === 'Accepted' || result?.status === 'Unknown') {
         const filters = {};
         if (profile_id != null) filters.profile_id = profile_id;
         if (connector_id != null) filters.connector_id = connector_id;
@@ -1081,69 +1471,21 @@ router.post(
     const client = getConnectedClients().get(cp.identity);
     if (!client) return res.status(400).json({ error: 'ERR_CHARGEPOINT_OFFLINE' });
 
-    const profiles = db.getChargingProfiles(cp.id);
-
+    let result;
     try {
-      await callClient(cp.identity, 'ClearChargingProfile', {});
+      result = await pushChargingProfiles(
+        cp.ocpp_version === '2.0.1' ? '2.0.1' : '1.6',
+        db.getChargingProfiles(cp.id),
+        (method, params) => callClient(cp.identity, method, params),
+        (p, status) => db.updateChargingProfileStatus(p.id, status)
+      );
     } catch (e) {
       return errorResponse(res, 500, e.message);
     }
-
-    let accepted = 0,
-      rejected = 0,
-      errors = 0;
-    for (const p of profiles) {
-      let chargingSchedule;
-      try {
-        chargingSchedule = JSON.parse(p.schedule_json);
-      } catch {
-        chargingSchedule = {};
-      }
-
-      const csChargingProfiles = {
-        chargingProfileId: p.profile_id,
-        stackLevel: p.stack_level,
-        chargingProfilePurpose: p.profile_purpose,
-        chargingProfileKind: p.profile_kind,
-        chargingSchedule,
-      };
-      if (p.recurrency_kind) csChargingProfiles.recurrencyKind = p.recurrency_kind;
-      if (p.valid_from) csChargingProfiles.validFrom = p.valid_from;
-      if (p.valid_to) csChargingProfiles.validTo = p.valid_to;
-
-      try {
-        let result;
-        if (cp.ocpp_version === '2.0.1') {
-          const chargingProfile201 = {
-            id: p.profile_id,
-            stackLevel: p.stack_level,
-            chargingProfilePurpose: mapPurposeTo201(p.profile_purpose),
-            chargingProfileKind: p.profile_kind,
-            chargingSchedule: [{ id: 1, ...chargingSchedule }],
-          };
-          if (p.recurrency_kind) chargingProfile201.recurrencyKind = p.recurrency_kind;
-          if (p.valid_from) chargingProfile201.validFrom = p.valid_from;
-          if (p.valid_to) chargingProfile201.validTo = p.valid_to;
-          result = await callClient(cp.identity, 'SetChargingProfile', {
-            evseId: p.evse_id ?? p.connector_id ?? 0,
-            chargingProfile: chargingProfile201,
-          });
-        } else {
-          result = await callClient(cp.identity, 'SetChargingProfile', {
-            connectorId: p.connector_id,
-            csChargingProfiles,
-          });
-        }
-        const status = result?.status ?? 'Rejected';
-        db.updateChargingProfileStatus(p.id, status);
-        status === 'Accepted' ? accepted++ : rejected++;
-      } catch {
-        errors++;
-      }
-    }
+    const { sent, accepted, rejected, errors } = result;
 
     broadcast('charging_profile_updated', { chargepoint_id: cp.id }, cp.site_id ?? null);
-    res.json({ sent: profiles.length, accepted, rejected, errors });
+    res.json({ sent, accepted, rejected, errors });
   }
 );
 
@@ -1214,7 +1556,9 @@ router.delete(
           ? { chargingProfileId: profile.profile_id }
           : { id: profile.profile_id };
       const result = await callClient(cp.identity, 'ClearChargingProfile', clearParams);
-      if (result?.status === 'Accepted') {
+      // « Unknown » : le profil n'existe plus côté borne (perdu au redémarrage…) ; on supprime
+      // quand même la ligne, sinon elle resterait indéfiniment impossible à retirer de l'UI
+      if (result?.status === 'Accepted' || result?.status === 'Unknown') {
         db.deleteChargingProfileById(profileDbId);
         broadcast('charging_profile_updated', { chargepoint_id: cp.id }, cp.site_id ?? null);
       }
@@ -1250,6 +1594,7 @@ router.post(
   async (req, res) => {
     const cp = db.getChargepointById(Number(req.params.id));
     if (!cp) return res.status(404).json({ error: 'ERR_CHARGEPOINT_NOT_FOUND' });
+    if (startBlockReason(cp)) return res.status(409).json({ error: 'ERR_CHARGEPOINT_NO_SITE' });
 
     if (req.user.role !== 'admin') {
       const managedIds = getUserManagedSiteIds(req);
@@ -1266,10 +1611,15 @@ router.post(
     try {
       let result;
       if (cp.ocpp_version === '2.0.1') {
+        // Type de jeton réel du badge (ISO14443 par défaut) : un type différent de celui que la
+        // borne lira sur le badge ferait refuser la réservation à l'utilisation
+        const tokenType = isGeneratedTag(id_tag)
+          ? 'Central'
+          : db.getIdTagByTag(id_tag, cp.site_id)?.token_type || 'ISO14443';
         result = await callClient(cp.identity, 'ReserveNow', {
           id: reservation_id,
           expiryDateTime: expiry_date,
-          idToken: { idToken: id_tag, type: 'ISO14443' },
+          idToken: { idToken: id_tag, type: tokenType },
           evseId: connector_id,
         });
       } else {
@@ -1431,6 +1781,7 @@ router.post(
 
     const cp = db.getChargepointById(Number(chargepoint_id));
     if (!cp) return res.status(404).json({ error: 'ERR_CHARGEPOINT_NOT_FOUND' });
+    if (startBlockReason(cp)) return res.status(409).json({ error: 'ERR_CHARGEPOINT_NO_SITE' });
 
     // Vérifier que le manager gère ce site
     if (req.user.role !== 'admin') {
@@ -1460,18 +1811,17 @@ router.post(
       }
     }
 
-    const pendingKey = `${cp.identity}_${connector_id}`;
-    pendingRemoteStarts.set(pendingKey, { source: 'web', userId: null });
-    setTimeout(() => pendingRemoteStarts.delete(pendingKey), 60000);
-
     try {
-      const result = await remoteStartTransaction(cp.identity, Number(connector_id), idTag);
-      if (result.status !== 'Accepted') {
-        pendingRemoteStarts.delete(pendingKey);
-      }
+      // Démarrage mémorisé avec son badge jusqu'au StartTransaction (voir remoteStarts.js)
+      const result = await remoteStartTransaction(
+        cp.identity,
+        Number(connector_id),
+        idTag,
+        req.body.evse_id ?? null,
+        { source: 'web', userId: null }
+      );
       res.json({ result, idTag });
     } catch (err) {
-      pendingRemoteStarts.delete(pendingKey);
       errorResponse(res, 500, err.message);
     }
   }
@@ -1707,8 +2057,14 @@ router.put(
             },
           ],
         });
-        db.upsertChargepointVariable(cp.id, component, variable, 'Actual', String(value));
-        return res.json({ result });
+        // Le CSMS ne retient la valeur que si la borne l'a acceptée (attributeStatus :
+        // Accepted | RebootRequired ; sinon Rejected, UnknownComponent, UnknownVariable,
+        // NotSupportedAttributeType) — comme pour ChangeConfiguration en 1.6
+        const attributeStatus = result?.setVariableResult?.[0]?.attributeStatus;
+        if (attributeStatus === 'Accepted' || attributeStatus === 'RebootRequired') {
+          db.upsertChargepointVariable(cp.id, component, variable, 'Actual', String(value));
+        }
+        return res.json({ result, status: attributeStatus ?? 'Rejected' });
       } catch (e) {
         return errorResponse(res, 500, e.message);
       }
@@ -1831,14 +2187,15 @@ router.post(
   requireRole('admin'),
   ...validateSchema(schema.InitVariable),
   (req, res) => {
-    const { component, variable, attribute, value, enabled } = matchedData(req);
+    const { component, variable, attribute, value, enabled, instance } = matchedData(req);
     try {
       const result = db.createInitialChargepointVariable(
         component,
         variable,
         attribute || 'Actual',
         value,
-        enabled ?? false
+        enabled ?? false,
+        instance || ''
       );
       res.json({ id: result.lastInsertRowid });
     } catch (e) {
@@ -1896,17 +2253,29 @@ router.post('/init-config/variables/cascade-all', requireRole('admin'), async (r
     let cpQueued = false;
 
     for (const v of vars) {
+      // Variable verrouillée (override) sur cette borne : la valeur globale ne l'écrase pas
+      // (même règle que pour OCPP 1.6)
+      const existing = db.getChargepointVariableByKey(
+        cp.id,
+        v.component,
+        v.variable,
+        v.attribute || 'Actual',
+        v.instance || ''
+      );
+      if (existing?.is_override) {
+        skipped.push({
+          identity: cp.identity,
+          key: `${v.component}.${v.variable}`,
+          reason: 'override',
+        });
+        continue;
+      }
+      // La borne a déjà la bonne valeur : rien à envoyer (même règle que pour OCPP 1.6)
+      if (existing?.value === v.value) continue;
       if (isOnline) {
         try {
           const result = await callClient(cp.identity, 'SetVariables', {
-            setVariableData: [
-              {
-                component: { name: v.component },
-                variable: { name: v.variable },
-                attributeType: v.attribute || 'Actual',
-                attributeValue: v.value,
-              },
-            ],
+            setVariableData: [buildSetVariableData(v)],
           });
           const setResult = result?.setVariableResult?.[0];
           if (
@@ -1918,7 +2287,9 @@ router.post('/init-config/variables/cascade-all', requireRole('admin'), async (r
               v.component,
               v.variable,
               v.attribute || 'Actual',
-              v.value
+              v.value,
+              0,
+              v.instance || ''
             );
             applied.push({ identity: cp.identity, key: `${v.component}.${v.variable}` });
           } else {
@@ -1960,16 +2331,21 @@ router.post(
     if (cp.ocpp_version === '2.0.1') {
       const vars = db.getEnabledInitialChargepointVariables();
       for (const v of vars) {
+        // Variable verrouillée (override) : on ne touche pas (même règle que pour OCPP 1.6)
+        if (
+          db.getChargepointVariableByKey(
+            cp.id,
+            v.component,
+            v.variable,
+            v.attribute || 'Actual',
+            v.instance || ''
+          )?.is_override
+        ) {
+          continue;
+        }
         try {
           const result = await callClient(cp.identity, 'SetVariables', {
-            setVariableData: [
-              {
-                component: { name: v.component },
-                variable: { name: v.variable },
-                attributeType: v.attribute || 'Actual',
-                attributeValue: v.value,
-              },
-            ],
+            setVariableData: [buildSetVariableData(v)],
           });
           const setResult = result?.setVariableResult?.[0];
           if (
@@ -1981,7 +2357,9 @@ router.post(
               v.component,
               v.variable,
               v.attribute || 'Actual',
-              v.value
+              v.value,
+              0,
+              v.instance || ''
             );
           }
         } catch (e) {
@@ -2009,12 +2387,16 @@ router.post(
         logger.warn(`[InitSeq] ${cp.identity} ChangeConfiguration ${cfg.key}: ${e.message}`);
       }
     }
+    // La branche 1.6 ne répondait jamais (requête pendante jusqu'au timeout client)
+    return res.json({ ok: true });
   }
 );
 
 router.post('/init-config/cascade-all', requireRole('admin'), async (req, res) => {
   const configs = db.getEnabledInitialChargepointConfig();
-  const chargepoints = db.getAllChargepoints();
+  // Clés de configuration 1.6 (ChangeConfiguration) : les bornes 2.0.1 ont leurs propres
+  // variables (/init-config/variables/cascade-all) — ChangeConfiguration n'existe pas en 2.0.1
+  const chargepoints = db.getAllChargepoints().filter((cp) => cp.ocpp_version !== '2.0.1');
   const clients = getConnectedClients();
 
   const applied = [];
@@ -2084,6 +2466,7 @@ router.get(
     if (req.query.chargepoint_id) filters.chargepoint_id = Number(req.query.chargepoint_id);
     if (req.query.site_id) filters.site_id = Number(req.query.site_id);
     if (req.query.status) filters.status = req.query.status;
+    if (req.query.category) filters.category = req.query.category;
     if (req.query.from) filters.from = req.query.from;
     if (req.query.to) filters.to = req.query.to;
     if (req.query.limit === 'all') {
@@ -2097,14 +2480,14 @@ router.get(
 
     const user = req.user;
     if (user.role !== 'admin') {
-      const siteIds = getUserSiteIds(req);
+      const siteIds = getUserManagedSiteIds(req);
       if (siteIds && siteIds.length > 0) {
         filters.site_ids = siteIds;
       } else if (siteIds && siteIds.length === 0) {
         return res.json({
           data: [],
           total: 0,
-          stats: { totalEnergy: 0, activeCount: 0, totalMinutes: 0 },
+          stats: { totalEnergy: 0, activeCount: 0, totalMinutes: 0, costByCurrency: [] },
         });
       }
     }
@@ -2122,12 +2505,15 @@ router.get(
     if (req.query.chargepoint_id) filters.chargepoint_id = Number(req.query.chargepoint_id);
     if (req.query.site_id) filters.site_id = Number(req.query.site_id);
     if (req.query.status) filters.status = req.query.status;
+    if (req.query.category) filters.category = req.query.category;
     if (req.query.from) filters.from = req.query.from;
     if (req.query.to) filters.to = req.query.to;
+    // Export des sessions d'un salarié avant la suppression de son compte (admin)
+    if (req.query.user_id && req.user.role === 'admin') filters.user_id = Number(req.query.user_id);
 
     const user = req.user;
     if (user.role !== 'admin') {
-      const siteIds = getUserSiteIds(req);
+      const siteIds = getUserManagedSiteIds(req);
       if (siteIds && siteIds.length > 0) {
         filters.site_ids = siteIds;
       } else if (siteIds && siteIds.length === 0) {
@@ -2136,57 +2522,44 @@ router.get(
     }
 
     const transactions = db.getTransactions(filters);
-    const lng = req.user.langue || 'fr';
-    const headers = [
-      trad('csvExportTitle.transaction_id', { lng }),
-      trad('csvExportTitle.chargepoint', { lng }),
-      trad('csvExportTitle.site', { lng }),
-      trad('csvExportTitle.connector', { lng }),
-      trad('csvExportTitle.tag', { lng }),
-      trad('csvExportTitle.user', { lng }),
-      trad('csvExportTitle.source', { lng }),
-      trad('csvExportTitle.start', { lng }),
-      trad('csvExportTitle.end', { lng }),
-      trad('csvExportTitle.meter_start', { lng }),
-      trad('csvExportTitle.meter_stop', { lng }),
-      trad('csvExportTitle.energy', { lng }),
-      trad('csvExportTitle.duration', { lng }),
-      trad('csvExportTitle.status', { lng }),
-      trad('csvExportTitle.stop_reason', { lng }),
-    ];
-    const csvRows = [headers.join(';')];
-    for (const t of transactions) {
-      const energy =
-        t.meter_stop != null && t.meter_start != null
-          ? ((t.meter_stop - t.meter_start) / 1000).toFixed(2)
-          : '';
-      let duration = '';
-      if (t.start_time && t.stop_time) {
-        const diffMs = new Date(t.stop_time) - new Date(t.start_time);
-        duration = (diffMs / 60000).toFixed(1);
+    const csv = buildTransactionsCsv(transactions, {
+      withUser: true,
+      lng: req.user.langue || 'fr',
+    });
+    const filename = `transactions-${new Date().toISOString().slice(0, 10)}.csv`;
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.send(csv);
+  }
+);
+
+// Export « remboursement » : sessions des badges d'une catégorie (pro par défaut),
+// agrégées par site puis par salarié
+router.get(
+  '/transactions/reimbursement/csv',
+  requireManager,
+  ...validateSchema(schema.ReimbursementQuery),
+  (req, res) => {
+    const filters = { category: req.query.category || 'pro' };
+    if (req.query.site_id) filters.site_id = Number(req.query.site_id);
+    if (req.query.from) filters.from = req.query.from;
+    if (req.query.to) filters.to = req.query.to;
+
+    if (req.user.role !== 'admin') {
+      const siteIds = getUserManagedSiteIds(req);
+      if (siteIds && siteIds.length > 0) {
+        filters.site_ids = siteIds;
+      } else if (siteIds && siteIds.length === 0) {
+        return res.status(403).json({ error: 'ERR_NO_AUTHORIZED_SITE' });
       }
-      const row = [
-        t.transaction_id,
-        t.chargepoint_identity || '',
-        t.site_name || '',
-        t.connector_id,
-        t.id_tag || '',
-        t.tag_username || '',
-        t.start_source || '',
-        t.start_time || '',
-        t.stop_time || '',
-        t.meter_start != null ? t.meter_start : '',
-        t.meter_stop != null ? t.meter_stop : '',
-        energy,
-        duration,
-        t.status || '',
-        t.stop_reason || '',
-      ].map((v) => `"${String(v).replace(/"/g, '""').replace(/;/g, ',')}"`);
-      csvRows.push(row.join(';'));
     }
 
-    const csv = '\uFEFF' + csvRows.join('\r\n');
-    const filename = `transactions-${new Date().toISOString().slice(0, 10)}.csv`;
+    // Corrections saisies pendant la période sur des sessions antérieures (déjà exportées)
+    const csv = buildReimbursementCsv(db.getReimbursementReport(filters), {
+      lng: req.user.langue || 'fr',
+      adjustments: db.getReimbursementAdjustments(filters),
+    });
+    const filename = `remboursement-${filters.category}-${new Date().toISOString().slice(0, 10)}.csv`;
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     res.send(csv);
@@ -2196,14 +2569,133 @@ router.get(
 // ══════════════════════════════════════
 //  TRANSACTION DETAIL (métadonnées)
 // ══════════════════════════════════════
+// Admin, manager du site où la session a eu lieu (site figé au démarrage), ou titulaire du badge
+function canViewTransaction(req, tx) {
+  if (req.user.role === 'admin') return true;
+  if (tx.tag_user_id != null && tx.tag_user_id === req.user.id) return true;
+  const managedIds = getUserManagedSiteIds(req);
+  return !!(tx.site_id && managedIds && managedIds.includes(tx.site_id));
+}
+
+// :id = identifiant interne de la transaction (transactions.id) : le transaction_id OCPP n'est
+// unique que pour une borne (2.0.1 : généré par la borne), il ne peut pas servir de clé d'URL
+router.get('/transactions/:id', requireAuth, ...validateSchema(schema.IdParam), (req, res) => {
+  const tx = db.getTransactionFullById(Number(req.params.id));
+  if (!tx) return res.status(404).json({ error: 'Not found' });
+  if (!canViewTransaction(req, tx)) return res.status(403).json({ error: 'ERR_ACCESS_DENIED' });
+  res.json({
+    ...tx,
+    corrections: db.getTransactionCorrections(tx.id),
+    can_correct: canCorrectTransaction(req, tx),
+  });
+});
+
+// Correction du badge d'une session : admin, ou manager du site de la session (site figé au
+// démarrage), y compris sur ses propres sessions. Jamais une session refusée, ni sur un site
+// archivé. Le coût et les index ne changent pas.
+function canCorrectTransaction(req, tx) {
+  if (!tx || !['Completed', 'Active'].includes(tx.status) || !tx.site_id) return false;
+  const site = db.getSiteById(tx.site_id);
+  if (!site || site.archived_at) return false;
+  if (req.user.role === 'admin') return true;
+  const managedIds = getUserManagedSiteIds(req);
+  return !!(managedIds && managedIds.includes(tx.site_id));
+}
+
+// Badges du site de la session ; un gestionnaire n'y voit que ceux de son périmètre (mêmes règles
+// que la page Badges : badges globaux des salariés dont tous les sites sont les siens)
+function badgeCandidates(req, tx) {
+  const ctx = idTagPolicyContext(req);
+  return db
+    .getBadgeCorrectionCandidates(tx.site_id)
+    .filter((t) => !isGeneratedTag(t.id_tag))
+    .filter((t) => ctx.isAdmin || canAccessIdTag(ctx, t, db.getUserScope(t.user_id)));
+}
+
 router.get(
-  '/transactions/:transactionId',
-  requireAuth,
-  ...validateSchema(schema.TransactionIdParam),
+  '/transactions/:id/badge-candidates',
+  requireManager,
+  ...validateSchema(schema.IdParam),
   (req, res) => {
-    const tx = db.getTransactionFull(req.params.transactionId);
+    const tx = db.getTransactionById(Number(req.params.id));
     if (!tx) return res.status(404).json({ error: 'Not found' });
-    res.json(tx);
+    if (!canCorrectTransaction(req, tx)) {
+      return res.status(403).json({ error: 'ERR_TRANSACTION_NOT_CORRECTABLE' });
+    }
+    res.json(badgeCandidates(req, tx));
+  }
+);
+
+router.post(
+  '/transactions/:id/badge-correction',
+  requireManager,
+  ...validateSchema(schema.IdParam, schema.BadgeCorrection),
+  (req, res) => {
+    const result = validationResult(req);
+    if (!result.isEmpty()) {
+      return res.status(400).json({ error: result.array().map((e) => e.msg) });
+    }
+    const data = matchedData(req);
+    const tx = db.getTransactionById(Number(req.params.id));
+    if (!tx) return res.status(404).json({ error: 'Not found' });
+    if (!canCorrectTransaction(req, tx)) {
+      return res.status(403).json({ error: 'ERR_TRANSACTION_NOT_CORRECTABLE' });
+    }
+    // Uniquement un badge enregistré pour le site de la session
+    const tag = badgeCandidates(req, tx).find((t) => t.id === data.id_tag_id);
+    if (!tag) return res.status(400).json({ error: 'ERR_CORRECTION_TAG_NOT_ALLOWED' });
+    if (
+      tag.id_tag === tx.id_tag &&
+      (tag.user_id ?? null) === (tx.user_id ?? null) &&
+      tag.category === tx.tag_category
+    ) {
+      return res.status(400).json({ error: 'ERR_CORRECTION_NO_CHANGE' });
+    }
+    const updated = db.correctTransactionBadge(tx.id, tag, {
+      authorId: req.user.id,
+      authorName: req.user.shortname || req.user.useremail,
+      reason: data.reason,
+    });
+    logger.info(
+      `Transaction #${tx.id} badge corrected by ${req.user.useremail}: ${tx.id_tag} -> ${tag.id_tag}`
+    );
+    res.json({ transaction: updated, corrections: db.getTransactionCorrections(tx.id) });
+  }
+);
+
+// Clôture manuelle d'une transaction restée active en base alors que la borne ne la
+// renverra jamais (borne hors service, file hors ligne perdue…). Rien n'est envoyé à la borne :
+// ce n'est pas un arrêt de charge. Clôture closed_by = server, avec le dernier relevé connu :
+// un arrêt réel envoyé plus tard par la borne corrige encore la session.
+router.post(
+  '/transactions/:id/close',
+  requireManager,
+  ...validateSchema(schema.IdParam),
+  (req, res) => {
+    const tx = db.getTransactionById(Number(req.params.id));
+    if (!tx) return res.status(404).json({ error: 'Not found' });
+    const cp = db.getChargepointById(tx.chargepoint_id);
+    if (!cp) return res.status(404).json({ error: 'ERR_CHARGEPOINT_NOT_FOUND' });
+
+    if (req.user.role !== 'admin') {
+      const managedIds = getUserManagedSiteIds(req);
+      if (managedIds !== null && !managedIds.includes(cp.site_id)) {
+        return res.status(403).json({ error: 'ERR_SITE_NOT_MANAGED' });
+      }
+    }
+
+    const { tx: closedTx, closed } = db.closeTransactionManually(tx.id);
+    if (!closed) return res.status(409).json({ error: 'ERR_TRANSACTION_NOT_ACTIVE' });
+
+    logger.info(
+      `Transaction ${tx.transaction_id} on ${cp.identity} closed manually by ${req.user.useremail}`
+    );
+    broadcast(
+      'transaction_stop',
+      { identity: cp.identity, transactionId: tx.transaction_id, reason: 'Other' },
+      cp.site_id ?? null
+    );
+    res.json({ transaction: closedTx });
   }
 );
 
@@ -2211,15 +2703,25 @@ router.get(
 //  TRANSACTION VALUES (graphiques)
 // ══════════════════════════════════════
 router.get(
-  '/transactions/:transactionId/values',
+  '/transactions/:id/values',
   requireAuth,
-  ...validateSchema(schema.TransactionIdParam),
+  ...validateSchema(schema.IdParam),
   (req, res) => {
-    const transactionId = req.params.transactionId;
-    const values = db.getTransactionValues(transactionId);
+    const tx = db.getTransactionFullById(Number(req.params.id));
+    if (!tx) return res.status(404).json({ error: 'Not found' });
+    if (!canViewTransaction(req, tx)) {
+      return res.status(403).json({ error: 'ERR_ACCESS_DENIED' });
+    }
+    const values = db.getTransactionValues(tx.chargepoint_id, tx.transaction_id);
+
+    const energie = withSessionBounds(
+      sessionEnergyEntries(values && values.energie, tx.cost_details),
+      tx
+    );
+
     if (!values)
       return res.json({
-        energie: [],
+        energie,
         courant: [],
         soc: [],
         temperature: [],
@@ -2227,7 +2729,7 @@ router.get(
         frequence: [],
       });
     res.json({
-      energie: values.energie ? JSON.parse(values.energie) : [],
+      energie,
       courant: values.courant ? JSON.parse(values.courant) : [],
       soc: values.soc ? JSON.parse(values.soc) : [],
       temperature: values.temperature ? JSON.parse(values.temperature) : [],
@@ -2256,7 +2758,7 @@ router.get(
 
     // Empêcher un manager de voir tous les messages hors de ses sites
     if (req.user.role !== 'admin') {
-      const siteIds = getUserSiteIds(req);
+      const siteIds = getUserManagedSiteIds(req);
       if (siteIds && siteIds.length > 0) {
         filters.site_ids = siteIds;
       } else if (siteIds && siteIds.length === 0) {
@@ -2273,8 +2775,11 @@ router.delete(
   requireRole('admin'),
   ...validateSchema(schema.OcppMessagesQuery),
   (req, res) => {
-    db.clearOcppMessages(req.query.chargepoint_id ? Number(req.query.chargepoint_id) : null);
-    res.json({ ok: true });
+    const deleted = db.clearOcppMessages(
+      req.query.chargepoint_id ? Number(req.query.chargepoint_id) : null,
+      req.query.before || null
+    );
+    res.json({ deleted });
   }
 );
 
@@ -2293,7 +2798,7 @@ router.get(
     if (req.query.date_to) filters.date_to = req.query.date_to;
 
     if (req.user.role !== 'admin') {
-      const siteIds = getUserSiteIds(req);
+      const siteIds = getUserManagedSiteIds(req);
       if (siteIds && siteIds.length > 0) {
         filters.site_ids = siteIds;
       } else if (siteIds && siteIds.length === 0) {
@@ -2313,6 +2818,7 @@ router.get(
     ];
     const csvRows = [headers.join(';')];
     for (const m of messages) {
+      // Action et payload viennent de la borne : formules neutralisées (injection CSV)
       const row = [
         m.timestamp || '',
         m.chargepoint_identity || '',
@@ -2320,7 +2826,7 @@ router.get(
         m.message_type || '',
         m.action || '',
         m.payload || '',
-      ].map((v) => `"${String(v).replace(/"/g, '""').replace(/;/g, ',')}"`);
+      ].map(csvCell);
       csvRows.push(row.join(';'));
     }
 
@@ -2338,27 +2844,57 @@ router.get(
 // ══════════════════════════════════════
 //  ID TAGS
 // ══════════════════════════════════════
+// Contexte des droits sur les badges (voir idTagPolicy.js)
+function idTagPolicyContext(req) {
+  return { isAdmin: req.user.role === 'admin', managedSiteIds: getUserManagedSiteIds(req) || [] };
+}
+
+// Badges générés par le CSMS (ADMIN, MGR-x, WEB-x) : ni modifiés ni supprimés à la main
+function generatedTagError(idTag, action) {
+  if (!isGeneratedTag(idTag)) return null;
+  return action === 'delete' ? 'ERR_AUTOTAG_NO_DELETE' : 'ERR_AUTOTAG_READONLY';
+}
+
 router.get('/id-tags', requireManager, (req, res) => {
-  let tags = db.getAllIdTags();
-  // Filtrer par sites gérés si l'utilisateur n'est pas admin
-  if (req.user.role !== 'admin') {
-    const managedSiteIds = getUserManagedSiteIds(req);
-    if (managedSiteIds !== null) {
-      tags = tags.filter((t) => !t.site_id || managedSiteIds.includes(t.site_id));
-    }
-  }
+  const ctx = idTagPolicyContext(req);
+  const conflicts = new Set(db.getIdTagScopeConflictCodes());
+  const tags = db
+    .getAllIdTags()
+    .map((t) => ({
+      ...t,
+      can_manage: !isGeneratedTag(t.id_tag) && canAccessIdTag(ctx, t, db.getUserScope(t.user_id)),
+      scope_conflict: conflicts.has(t.id_tag),
+    }))
+    // Un gestionnaire ne voit que les badges qu'il gère (badges de ses sites, badges globaux de
+    // ses salariés) et les badges générés de ses sites
+    .filter(
+      (t) => ctx.isAdmin || t.can_manage || (t.site_id && ctx.managedSiteIds.includes(t.site_id))
+    );
   res.json(tags);
+});
+
+// Titulaires possibles d'un badge : tous les utilisateurs pour l'admin, les salariés de ses
+// sites pour un gestionnaire. global_allowed : un badge global peut lui être rattaché
+router.get('/id-tags/assignable-users', requireManager, (req, res) => {
+  const ctx = idTagPolicyContext(req);
+  const users = db.getUsersWithSites(ctx.isAdmin ? null : ctx.managedSiteIds);
+  res.json(
+    users
+      .filter((u) => ctx.isAdmin || u.role !== 'admin')
+      .map((u) => ({
+        id: u.id,
+        name: u.shortname || u.useremail,
+        site_ids: u.site_ids,
+        global_allowed: canOwnGlobalTag(ctx, { role: u.role, site_ids: u.site_ids }),
+      }))
+  );
 });
 
 router.get('/id-tags/:id', requireManager, ...validateSchema(schema.IdParam), (req, res) => {
   const tag = db.getIdTagById(Number(req.params.id));
   if (!tag) return res.status(404).json({ error: 'ERR_TAG_NOT_FOUND' });
-  if (req.user.role !== 'admin') {
-    const managedSiteIds = getUserManagedSiteIds(req);
-    // Managers can access global tags (no site_id) or tags from managed sites only.
-    if (managedSiteIds !== null && tag.site_id && !managedSiteIds.includes(tag.site_id)) {
-      return res.status(403).json({ error: 'ERR_SITE_NOT_MANAGED' });
-    }
+  if (!canAccessIdTag(idTagPolicyContext(req), tag, db.getUserScope(tag.user_id))) {
+    return res.status(403).json({ error: 'ERR_SITE_NOT_MANAGED' });
   }
   res.json(tag);
 });
@@ -2369,34 +2905,29 @@ router.post('/id-tags', requireManager, checkSchema(schema.IdTag), (req, res) =>
     return res.status(400).json({ error: result.array().map((e) => e.msg) });
   }
   const data = matchedData(req);
-  // Un manager doit obligatoirement spécifier un site qu'il gère
-  if (req.user.role !== 'admin') {
-    if (!data.site_id) {
-      return res.status(400).json({ error: 'ERR_SITE_REQUIRED' });
-    }
-    const managedSiteIds = getUserManagedSiteIds(req);
-    if (managedSiteIds !== null && !managedSiteIds.includes(data.site_id)) {
-      return res.status(403).json({ error: 'ERR_SITE_NOT_MANAGED' });
-    }
+  // Préfixes réservés aux badges générés (ADMIN, MGR-, WEB-)
+  if (isGeneratedTag(data.id_tag)) return res.status(400).json({ error: 'ERR_TAG_RESERVED' });
+  const next = { site_id: data.site_id || null, user_id: data.user_id ?? null };
+  if (siteArchivedError(res, next.site_id)) return;
+  const denied = idTagWriteError(idTagPolicyContext(req), next, db.getUserScope(next.user_id));
+  if (denied) {
+    return res.status(denied === 'ERR_SITE_REQUIRED' ? 400 : 403).json({ error: denied });
   }
-  // Vérifier l'unicité du couple (id_tag, site_id)
-  const existing = db.getIdTagByTag(data.id_tag, data.site_id || null);
-  if (
-    existing &&
-    existing.id_tag === data.id_tag &&
-    (existing.site_id || null) === (data.site_id || null)
-  ) {
+  // Un code est soit global, soit limité à des sites : jamais les deux, ni deux fois le même site
+  if (db.hasIdTagScopeConflict(data.id_tag, next.site_id)) {
     return res.status(400).json({ error: 'ERR_TAG_ALREADY_EXISTS' });
   }
   try {
     const tag = db.createIdTag(
       data.id_tag,
-      data.user_id,
-      data.site_id,
+      next.user_id,
+      next.site_id,
       data.description,
       data.expiry_date,
       data.active,
-      data.token_type
+      data.token_type,
+      null,
+      data.category
     );
     res.status(201).json(tag);
   } catch (e) {
@@ -2409,22 +2940,10 @@ router.put(
   requireManager,
   ...validateSchema(schema.IdParam, schema.IdTag),
   (req, res) => {
-    // Vérifier si le tag est auto-généré (WEB-*)
     const existing = db.getIdTagById(Number(req.params.id));
     if (!existing) return res.status(404).json({ error: 'ERR_TAG_NOT_FOUND' });
-    if (existing.id_tag.startsWith('WEB-')) {
-      return res.status(403).json({ error: 'ERR_AUTOTAG_READONLY' });
-    }
-    // Un manager ne peut modifier que les tags de ses sites
-    if (req.user.role !== 'admin') {
-      const managedSiteIds = getUserManagedSiteIds(req);
-      if (
-        managedSiteIds !== null &&
-        (!existing.site_id || !managedSiteIds.includes(existing.site_id))
-      ) {
-        return res.status(403).json({ error: 'ERR_SITE_NOT_MANAGED' });
-      }
-    }
+    const generated = generatedTagError(existing.id_tag, 'update');
+    if (generated) return res.status(403).json({ error: generated });
     const result = validationResult(req);
     if (!result.isEmpty()) {
       return res.status(400).json({ error: result.array().map((e) => e.msg) });
@@ -2434,18 +2953,30 @@ router.put(
     if (req.body.site_id === null && data.site_id === undefined) data.site_id = null;
     if (req.body.user_id === null && data.user_id === undefined) data.user_id = null;
     if (req.body.expiry_date === null && data.expiry_date === undefined) data.expiry_date = null;
-    // Un manager ne peut pas changer le site du tag vers un site qu'il ne gère pas
-    if (req.user.role !== 'admin') {
-      if (!data.site_id) {
-        return res.status(400).json({ error: 'ERR_SITE_REQUIRED' });
-      }
-      const managedSiteIds = getUserManagedSiteIds(req);
-      if (managedSiteIds !== null && !managedSiteIds.includes(data.site_id)) {
-        return res.status(403).json({ error: 'ERR_SITE_NOT_MANAGED' });
-      }
+    // Le code identifie la carte et son historique : il ne change pas (nouvelle carte = nouveau badge)
+    if (data.id_tag !== existing.id_tag) {
+      return res.status(400).json({ error: 'ERR_TAG_CODE_IMMUTABLE' });
+    }
+    const next = {
+      site_id: data.site_id !== undefined ? data.site_id || null : existing.site_id,
+      user_id: data.user_id !== undefined ? data.user_id : existing.user_id,
+    };
+    if (next.site_id !== existing.site_id && siteArchivedError(res, next.site_id)) return;
+    const denied = idTagWriteError(idTagPolicyContext(req), next, db.getUserScope(next.user_id), {
+      existing,
+      existingOwner: db.getUserScope(existing.user_id),
+    });
+    if (denied) {
+      return res.status(denied === 'ERR_SITE_REQUIRED' ? 400 : 403).json({ error: denied });
+    }
+    if (
+      next.site_id !== existing.site_id &&
+      db.hasIdTagScopeConflict(existing.id_tag, next.site_id, existing.id)
+    ) {
+      return res.status(400).json({ error: 'ERR_TAG_ALREADY_EXISTS' });
     }
     try {
-      const tag = db.updateIdTag(Number(req.params.id), data);
+      const tag = db.updateIdTag(existing.id, { ...data, ...next });
       if (!tag) return res.status(404).json({ error: 'ERR_TAG_NOT_FOUND' });
       res.json(tag);
     } catch (e) {
@@ -2455,22 +2986,17 @@ router.put(
 );
 
 router.delete('/id-tags/:id', requireManager, ...validateSchema(schema.IdParam), (req, res) => {
-  // Vérifier si le tag est auto-généré (WEB-*)
   const existing = db.getIdTagById(Number(req.params.id));
-  if (existing && existing.id_tag.startsWith('WEB-')) {
-    return res.status(403).json({ error: 'ERR_AUTOTAG_NO_DELETE' });
+  if (!existing) return res.status(404).json({ error: 'ERR_TAG_NOT_FOUND' });
+  const generated = generatedTagError(existing.id_tag, 'delete');
+  if (generated) return res.status(403).json({ error: generated });
+  if (!canAccessIdTag(idTagPolicyContext(req), existing, db.getUserScope(existing.user_id))) {
+    return res.status(403).json({ error: 'ERR_SITE_NOT_MANAGED' });
   }
-  // Un manager ne peut supprimer que les tags de ses sites
-  if (req.user.role !== 'admin' && existing) {
-    const managedSiteIds = getUserManagedSiteIds(req);
-    if (
-      managedSiteIds !== null &&
-      (!existing.site_id || !managedSiteIds.includes(existing.site_id))
-    ) {
-      return res.status(403).json({ error: 'ERR_SITE_NOT_MANAGED' });
-    }
-  }
-  db.deleteIdTag(Number(req.params.id));
+  // Un badge qui a servi reste référencé par l'historique : il se désactive, il ne se supprime pas
+  const sessions = db.countIdTagSessions(existing);
+  if (sessions > 0) return res.status(409).json({ error: 'ERR_TAG_USED', count: sessions });
+  db.deleteIdTag(existing.id);
   res.json({ ok: true });
 });
 
@@ -2488,8 +3014,8 @@ router.get(
     if (req.query.status) filters.status = req.query.status;
     const pagination = parsePagination(req);
     filters.limit = pagination.limit;
-    // Filtrer par sites accessibles
-    const siteIds = getUserSiteIds(req);
+    // Filtrer par sites gérés
+    const siteIds = getUserManagedSiteIds(req);
     if (siteIds !== null) filters.site_ids = siteIds;
     const events = db.getIdTagEvents(filters);
     res.json(events);
@@ -2529,6 +3055,7 @@ router.get(
     if (req.query.chargepoint_id) filters.chargepoint_id = Number(req.query.chargepoint_id);
     if (req.query.site_id) filters.site_id = Number(req.query.site_id);
     if (req.query.event_type) filters.event_type = req.query.event_type;
+    if (req.query.level) filters.level = req.query.level;
     if (req.query.ocpp_version) filters.ocpp_version = req.query.ocpp_version;
     if (req.query.from) filters.from = req.query.from;
     if (req.query.to) filters.to = req.query.to;
@@ -2538,9 +3065,9 @@ router.get(
       filters.limit = Number(req.query.limit);
     }
     if (req.query.offset) filters.offset = Number(req.query.offset);
-    const siteIds = getUserSiteIds(req);
+    const siteIds = getUserManagedSiteIds(req);
     if (siteIds !== null) filters.site_ids = siteIds;
-    res.json(db.getErrorEvents(filters));
+    res.json(db.getErrorEvents(filters).map(withErrorLevel));
   }
 );
 
@@ -2572,7 +3099,7 @@ router.get('/dashboard', requireManager, (req, res) => {
   const allCps = db.getAllChargepoints();
   const filtered = filterBySite(req, allCps);
   const connected = filtered.filter((cp) => getConnectedClients().has(cp.identity));
-  const siteIds = getUserSiteIds(req);
+  const siteIds = getUserManagedSiteIds(req);
   const sitesCount = siteIds === null ? db.getAllSites().length : siteIds.length;
 
   // Filtrer les transactions actives par sites
@@ -2624,14 +3151,14 @@ router.get('/dashboard', requireManager, (req, res) => {
 });
 
 router.get('/dashboard/chart-data', requireManager, (req, res) => {
-  const siteIds = getUserSiteIds(req);
+  const siteIds = getUserManagedSiteIds(req);
   const rawDays = Number(req.query.days);
   const days = isNaN(rawDays) || rawDays < 0 ? 30 : rawDays === 0 ? 0 : Math.min(rawDays, 365);
   res.json(db.getDashboardChartData(siteIds, days));
 });
 
 router.get('/dashboard/kpi', requireManager, (req, res) => {
-  const siteIds = getUserSiteIds(req);
+  const siteIds = getUserManagedSiteIds(req);
   const rawDays = Number(req.query.days);
   const days = isNaN(rawDays) || rawDays < 0 ? 30 : rawDays === 0 ? 0 : Math.min(rawDays, 365);
   res.json(db.getChargingKpi(siteIds, days));
@@ -2686,45 +3213,92 @@ router.get('/user/available-connectors', requireAuth, (req, res) => {
   }
 });
 
+// Borne accessible à l'utilisateur pour un démarrage depuis le site web : { cp } ou { status, error }
+function getUserStartChargepoint(req, chargepointId) {
+  const cp = db.getChargepointById(Number(chargepointId));
+  if (!cp) return { status: 404, error: 'ERR_CHARGEPOINT_NOT_FOUND' };
+  // Borne sans site : inactive (voir chargepointPolicy.js)
+  if (startBlockReason(cp)) return { status: 409, error: 'ERR_CHARGEPOINT_NO_SITE' };
+  // Vérifier que l'utilisateur est autorisé sur le site de la borne (l'admin l'est toujours)
+  if (cp.site_id && req.user.role !== 'admin') {
+    const userSite = (req.user.sites || []).find((s) => s.site_id === cp.site_id);
+    if (!userSite || !userSite.authorized) {
+      return { status: 403, error: 'ERR_USER_NOT_AUTHORIZED_IN_SITE' };
+    }
+  }
+  return { cp };
+}
+
+function getUserStartTags(req, cp) {
+  return db.getUserStartIdTags(req.user.id, cp.site_id, {
+    ignoreUserSite: req.user.role === 'admin',
+  });
+}
+
+// Badge web automatique autorisé sur le site de la borne (réglage du site, admin)
+function siteAllowsAutoWebBadge(cp) {
+  const site = cp.site_id ? db.getSiteById(cp.site_id) : null;
+  return !!site && site.auto_web_badge !== 0;
+}
+
+// Badges utilisables par l'utilisateur pour démarrer sur cette borne (choix dans la confirmation
+// quand il y en a plusieurs). autoWeb : aucun badge → badge web automatique au démarrage ;
+// blocked : des badges, mais aucun valide (expirés, désactivés…) → démarrage refusé ;
+// noBadge : aucun badge et badge web automatique interdit sur ce site → démarrage refusé.
+router.get(
+  '/user/start-charge/id-tags',
+  requireAuth,
+  ...validateSchema(schema.UserStartChargeIdTagsQuery),
+  (req, res) => {
+    const { cp, status, error } = getUserStartChargepoint(req, req.query.chargepoint_id);
+    if (!cp) return res.status(status).json({ error });
+    const { candidates, usable } = getUserStartTags(req, cp);
+    const autoWebAllowed = siteAllowsAutoWebBadge(cp);
+    res.json({
+      idTags: usable,
+      autoWeb: candidates === 0 && autoWebAllowed,
+      blocked: candidates > 0 && usable.length === 0,
+      noBadge: candidates === 0 && !autoWebAllowed,
+    });
+  }
+);
+
 // Démarrer une recharge depuis le site web
 router.post(
   '/user/start-charge',
   requireAuth,
-  ...validateSchema(schema.StartCharge),
+  ...validateSchema(schema.UserStartCharge),
   async (req, res) => {
     const { chargepoint_id, connector_id } = req.body;
+    const requested = req.body.id_tag || null;
 
-    const cp = db.getChargepointById(Number(chargepoint_id));
-    if (!cp) return res.status(404).json({ error: 'ERR_CHARGEPOINT_NOT_FOUND' });
-
-    // Vérifier que l'utilisateur est autorisé sur le site de la borne
-    if (cp.site_id) {
-      const user = req.user;
-      if (user.role !== 'admin') {
-        const userSite = (user.sites || []).find((s) => s.site_id === cp.site_id);
-        if (!userSite || !userSite.authorized) {
-          return res.status(403).json({ error: 'ERR_USER_NOT_AUTHORIZED_IN_SITE' });
-        }
-      }
-    }
+    const { cp, status, error } = getUserStartChargepoint(req, chargepoint_id);
+    if (!cp) return res.status(status).json({ error });
 
     const client = getConnectedClients().get(cp.identity);
     if (!client) return res.status(400).json({ error: 'ERR_CHARGEPOINT_OFFLINE' });
 
-    // Trouver un id_tag associé à l'utilisateur pour cette borne
-    const userTags = db
-      .getAllIdTags()
-      .filter(
-        (t) => t.user_id === req.user.id && t.active && (!t.site_id || t.site_id === cp.site_id)
-      );
+    // Badge du démarrage : un démarrage à distance en attente n'est pas recontrôlé à la réception
+    // de la transaction, le badge doit donc être valide ici (actif, non expiré, bon site…).
+    const { candidates, usable } = getUserStartTags(req, cp);
     let idTag;
-    if (userTags.length > 0) {
-      idTag = userTags[0].id_tag;
-    } else {
-      // Créer automatiquement un tag web lié à l'utilisateur
+    if (candidates === 0) {
+      // Aucun badge pour ce site : badge web automatique lié à l'utilisateur, si le site le permet
+      if (!siteAllowsAutoWebBadge(cp)) {
+        return res.status(403).json({ error: 'ERR_NO_BADGE_FOR_SITE' });
+      }
       idTag = `WEB-${req.user.id}`;
-      const existingTag = db.getIdTagByTag(idTag, cp.site_id);
-      if (!existingTag) {
+      if (requested && requested !== idTag) {
+        return res.status(400).json({ error: 'ERR_ID_TAG_NOT_USABLE' });
+      }
+      // Déjà créé lors d'un démarrage précédent : réutilisé s'il appartient bien à l'utilisateur
+      // (fiche multi-sites) ; une fiche au nom d'un autre, ou propre à ce site, est refusée
+      const existingWebTag = db.getIdTagByTag(idTag, cp.site_id);
+      if (existingWebTag) {
+        if (existingWebTag.user_id !== req.user.id || existingWebTag.site_id) {
+          return res.status(403).json({ error: 'ERR_NO_VALID_ID_TAG' });
+        }
+      } else {
         db.createIdTag(
           idTag,
           req.user.id,
@@ -2734,22 +3308,33 @@ router.post(
           0
         );
       }
+    } else if (usable.length === 0) {
+      // Badges expirés / désactivés / bloqués : pas de repli sur le badge web automatique,
+      // qui contournerait le blocage décidé par l'administrateur
+      return res.status(403).json({ error: 'ERR_NO_VALID_ID_TAG' });
+    } else if (requested) {
+      if (!usable.some((t) => t.id_tag === requested)) {
+        return res.status(400).json({ error: 'ERR_ID_TAG_NOT_USABLE' });
+      }
+      idTag = requested;
+    } else if (usable.length === 1) {
+      idTag = usable[0].id_tag;
+    } else {
+      // Plusieurs badges valides (pro / perso…) : le choix revient à l'utilisateur
+      return res.status(409).json({ error: 'ERR_ID_TAG_CHOICE_REQUIRED' });
     }
 
-    // Marquer ce démarrage comme venant du web
-    const pendingKey = `${cp.identity}_${connector_id}`;
-    pendingRemoteStarts.set(pendingKey, { source: 'web', userId: req.user.id });
-    // Timeout de nettoyage au cas où la borne ne répond pas
-    setTimeout(() => pendingRemoteStarts.delete(pendingKey), 60000);
-
     try {
-      const result = await remoteStartTransaction(cp.identity, Number(connector_id), idTag);
-      if (result.status !== 'Accepted') {
-        pendingRemoteStarts.delete(pendingKey);
-      }
+      // Démarrage marqué « web » et mémorisé avec son badge jusqu'au StartTransaction
+      const result = await remoteStartTransaction(
+        cp.identity,
+        Number(connector_id),
+        idTag,
+        req.body.evse_id ?? null,
+        { source: 'web', userId: req.user.id }
+      );
       res.json({ result, idTag });
     } catch (err) {
-      pendingRemoteStarts.delete(pendingKey);
       errorResponse(res, 500, err.message);
     }
   }
@@ -2764,6 +3349,7 @@ router.get(
     const filters = {};
     if (req.query.from) filters.from = req.query.from;
     if (req.query.to) filters.to = req.query.to;
+    if (req.query.category) filters.category = req.query.category;
     res.json(db.getUserTransactionStats(req.user.id, filters));
   }
 );
@@ -2776,6 +3362,7 @@ router.get(
   (req, res) => {
     const filters = {};
     if (req.query.status) filters.status = req.query.status;
+    if (req.query.category) filters.category = req.query.category;
     if (req.query.from) filters.from = req.query.from;
     if (req.query.to) filters.to = req.query.to;
     if (req.query.limit === 'all') {
@@ -2798,58 +3385,15 @@ router.get(
   (req, res) => {
     const filters = {};
     if (req.query.status) filters.status = req.query.status;
+    if (req.query.category) filters.category = req.query.category;
     if (req.query.from) filters.from = req.query.from;
     if (req.query.to) filters.to = req.query.to;
     const transactions = db.getUserTransactions(req.user.id, filters);
-
-    const lng = req.user.langue || 'fr';
-    const headers = [
-      trad('csvExportTitle.transaction_id', { lng }),
-      trad('csvExportTitle.chargepoint', { lng }),
-      trad('csvExportTitle.site', { lng }),
-      trad('csvExportTitle.connector', { lng }),
-      trad('csvExportTitle.tag', { lng }),
-      trad('csvExportTitle.source', { lng }),
-      trad('csvExportTitle.start', { lng }),
-      trad('csvExportTitle.end', { lng }),
-      trad('csvExportTitle.meter_start', { lng }),
-      trad('csvExportTitle.meter_stop', { lng }),
-      trad('csvExportTitle.energy', { lng }),
-      trad('csvExportTitle.duration', { lng }),
-      trad('csvExportTitle.status', { lng }),
-      trad('csvExportTitle.stop_reason', { lng }),
-    ];
-    const csvRows = [headers.join(';')];
-    for (const t of transactions) {
-      const energy =
-        t.meter_stop != null && t.meter_start != null
-          ? ((t.meter_stop - t.meter_start) / 1000).toFixed(2)
-          : '';
-      let duration = '';
-      if (t.start_time && t.stop_time) {
-        const diffMs = new Date(t.stop_time) - new Date(t.start_time);
-        duration = (diffMs / 60000).toFixed(1);
-      }
-      const row = [
-        t.transaction_id,
-        t.chargepoint_identity || '',
-        t.site_name || '',
-        t.connector_id,
-        t.id_tag || '',
-        t.start_source || '',
-        t.start_time || '',
-        t.stop_time || '',
-        t.meter_start != null ? t.meter_start : '',
-        t.meter_stop != null ? t.meter_stop : '',
-        energy,
-        duration,
-        t.status || '',
-        t.stop_reason || '',
-      ].map((v) => `"${String(v).replace(/"/g, '""').replace(/;/g, ',')}"`);
-      csvRows.push(row.join(';'));
-    }
-
-    const csv = '\uFEFF' + csvRows.join('\r\n');
+    const csv = buildTransactionsCsv(transactions, {
+      withUser: false,
+      withTotal: true,
+      lng: req.user.langue || 'fr',
+    });
     const filename = `mes-transactions-${new Date().toISOString().slice(0, 10)}.csv`;
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
@@ -2873,12 +3417,9 @@ router.post(
     const tx = transactions.find((t) => t.transaction_id === transaction_id);
     if (!tx) return res.status(404).json({ error: 'ERR_TRANSACTION_NOT_FOUND' });
 
-    // Vérifier que le tag de la transaction est lié à l'utilisateur (sauf admin)
-    if (req.user.role !== 'admin') {
-      const tag = tx.id_tag ? db.getIdTagByTag(tx.id_tag, cp.site_id) : null;
-      if (!tag || tag.user_id !== req.user.id) {
-        return res.status(403).json({ error: 'ERR_TRANSACTION_NOT_OWNED' });
-      }
+    // Vérifier que la session appartient à l'utilisateur (titulaire figé au démarrage, sauf admin)
+    if (req.user.role !== 'admin' && tx.tag_user_id !== req.user.id) {
+      return res.status(403).json({ error: 'ERR_TRANSACTION_NOT_OWNED' });
     }
 
     const client = getConnectedClients().get(cp.identity);
@@ -3118,26 +3659,7 @@ router.put('/configeditor', requireRole('admin'), (req, res) => {
     return res.status(400).json({ error: 'ERR_INVALID_BODY' });
   }
   const rawFile = JSON.parse(fs.readFileSync(getConfigFilePath(), 'utf-8'));
-  const validKeys = new Set(CONFIG_FIELDS.map((f) => f.key));
-  for (const [key, value] of Object.entries(req.body)) {
-    if (!validKeys.has(key)) continue;
-    const field = CONFIG_FIELDS.find((f) => f.key === key);
-    let casted;
-    if (field.type === 'boolean') {
-      casted = value === true || value === 'true';
-    } else if (field.type === 'number') {
-      casted = Number(value);
-      if (Number.isNaN(casted)) continue;
-    } else if (field.type === 'csv-array') {
-      casted = String(value ?? '')
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean);
-    } else {
-      casted = value == null ? null : String(value);
-    }
-    deepSet(rawFile, key, casted);
-  }
+  applyConfigEdits(rawFile, req.body);
   const missingRequired = CONFIG_FIELDS.filter(
     (f) => f.required && deepGet(rawFile, f.key) == null
   );
@@ -3158,5 +3680,379 @@ router.put('/configeditor', requireRole('admin'), (req, res) => {
     process.exit(0);
   }, 300);
 });
+
+// ══════════════════════════════════════
+//  CODES D'ERREUR FOURNISSEUR (dictionnaire, admin)
+// ══════════════════════════════════════
+// Clé fabricant + modèle (model '' = tous les modèles). Saisie manuelle ou import CSV
+// `code;label;details` (cf. src/csvImport.js).
+
+function sendCsv(res, filename, content) {
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+  res.send(content);
+}
+
+const isUniqueViolation = (e) => e?.code === 'SQLITE_CONSTRAINT_UNIQUE';
+
+router.get('/vendor-error-codes/models', requireRole('admin'), (req, res) => {
+  res.json(db.getVendorErrorCodeModels());
+});
+
+router.get('/vendor-error-codes/template.csv', requireRole('admin'), (req, res) => {
+  sendCsv(res, 'error-codes-template.csv', buildErrorCodesCsv(CSV_TEMPLATE_ROWS));
+});
+
+router.get(
+  '/vendor-error-codes/export.csv',
+  requireRole('admin'),
+  ...validateSchema(schema.VendorErrorCodesQuery),
+  (req, res) => {
+    const { vendor, model = '' } = matchedData(req, { locations: ['query'] });
+    const slug = (v) => v.replace(/[^A-Za-z0-9_-]+/g, '_');
+    const filename = `error-codes-${slug(vendor)}-${model ? slug(model) : 'all'}.csv`;
+    sendCsv(res, filename, buildErrorCodesCsv(db.getVendorErrorCodes(vendor, model)));
+  }
+);
+
+router.get(
+  '/vendor-error-codes',
+  requireRole('admin'),
+  ...validateSchema(schema.VendorErrorCodesQuery),
+  (req, res) => {
+    const { vendor, model = '' } = matchedData(req, { locations: ['query'] });
+    res.json(db.getVendorErrorCodes(vendor, model));
+  }
+);
+
+router.post(
+  '/vendor-error-codes',
+  requireRole('admin'),
+  ...validateSchema(schema.VendorErrorCode),
+  (req, res) => {
+    const data = matchedData(req, { locations: ['body'] });
+    try {
+      const created = db.createVendorErrorCode({ ...data, model: data.model ?? '' });
+      logger.info(
+        `Vendor error code ${created.code} (${created.vendor}/${created.model || '*'}) added by ${req.user.useremail}`
+      );
+      res.status(201).json(created);
+    } catch (e) {
+      if (isUniqueViolation(e)) return res.status(409).json({ error: 'ERR_VENDOR_CODE_EXISTS' });
+      errorResponse(res, 400, e.message);
+    }
+  }
+);
+
+router.put(
+  '/vendor-error-codes/:id',
+  requireRole('admin'),
+  ...validateSchema(schema.IdParam, schema.VendorErrorCodeFields),
+  (req, res) => {
+    const id = Number(req.params.id);
+    if (!db.getVendorErrorCodeById(id)) {
+      return res.status(404).json({ error: 'ERR_VENDOR_CODE_NOT_FOUND' });
+    }
+    try {
+      const updated = db.updateVendorErrorCode(id, matchedData(req, { locations: ['body'] }));
+      logger.info(
+        `Vendor error code ${updated.code} (${updated.vendor}/${updated.model || '*'}) updated by ${req.user.useremail}`
+      );
+      res.json(updated);
+    } catch (e) {
+      if (isUniqueViolation(e)) return res.status(409).json({ error: 'ERR_VENDOR_CODE_EXISTS' });
+      errorResponse(res, 400, e.message);
+    }
+  }
+);
+
+router.delete(
+  '/vendor-error-codes/:id',
+  requireRole('admin'),
+  ...validateSchema(schema.IdParam),
+  (req, res) => {
+    const existing = db.getVendorErrorCodeById(Number(req.params.id));
+    if (!existing) return res.status(404).json({ error: 'ERR_VENDOR_CODE_NOT_FOUND' });
+    db.deleteVendorErrorCode(existing.id);
+    logger.info(
+      `Vendor error code ${existing.code} (${existing.vendor}/${existing.model || '*'}) deleted by ${req.user.useremail}`
+    );
+    res.json({ ok: true });
+  }
+);
+
+// Import : le fichier est envoyé tel quel (corps brut, 1 Mo max) ; fabricant, modèle et mode
+// (merge = ajout + mise à jour, replace = remplace tous les codes du couple) en paramètres
+const rawCsvBody = (req, res, next) =>
+  express.raw({ type: () => true, limit: CSV_MAX_BYTES })(req, res, (err) => {
+    if (err?.type === 'entity.too.large') {
+      return res.status(413).json({ error: 'ERR_CSV_TOO_LARGE' });
+    }
+    next(err);
+  });
+
+router.post(
+  '/vendor-error-codes/import',
+  requireRole('admin'),
+  rawCsvBody,
+  ...validateSchema(schema.VendorErrorCodesImportQuery),
+  (req, res) => {
+    const { vendor, model = '', mode = 'merge' } = matchedData(req, { locations: ['query'] });
+    let parsed;
+    try {
+      parsed = parseErrorCodesCsv(Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0));
+    } catch (e) {
+      if (e instanceof CsvImportError) return res.status(400).json({ error: e.code });
+      throw e;
+    }
+    const result = db.importVendorErrorCodes(vendor, model, parsed.rows, mode);
+    logger.info(
+      `Vendor error codes imported (${vendor}/${model || '*'}, ${mode}) by ${req.user.useremail}: ` +
+        `${result.added} added, ${result.updated} updated, ${result.deleted} removed, ${parsed.rejected.length} rejected`
+    );
+    res.json({
+      ...result,
+      total: parsed.rows.length,
+      rejected: parsed.rejected,
+      warnings: parsed.warnings,
+      encoding: parsed.encoding,
+    });
+  }
+);
+
+// ══════════════════════════════════════
+//  ADMIN — SYSTÈME
+// ══════════════════════════════════════
+const APP_VERSION = require('../package.json').version;
+
+router.get('/admin/info', requireRole('admin'), (req, res) => {
+  const stats = db.getSystemStats();
+  res.json({
+    version: APP_VERSION,
+    uptimeSeconds: process.uptime(),
+    memory: process.memoryUsage(),
+    dbSizeBytes: stats.dbSizeBytes,
+    counts: stats.counts,
+    connected: {
+      db: stats.connectedDb,
+      live: getConnectedClients().size,
+      total: stats.totalChargepoints,
+    },
+    schema: stats.schema,
+    env: getEnvironmentInfo({
+      sqliteVersion: stats.sqliteVersion,
+      logLevel: getConfig().loglevel || 'error',
+    }),
+    lastBackup: stats.lastBackup,
+  });
+});
+
+// ── E-mail de test ──
+// État du canal e-mail et adresse qui recevra le test (celle de l'administrateur connecté)
+router.get('/admin/notifications/test-email', requireRole('admin'), (req, res) => {
+  res.json({ enabled: getConfig().notifs?.mail?.enabled === true, to: req.user.useremail });
+});
+
+router.post(
+  '/admin/notifications/test-email',
+  requireRole('admin'),
+  limiters.testEmail,
+  async (req, res) => {
+    const result = await notifications.sendTestEmail(req.user);
+    if (result.disabled) return res.status(409).json({ error: 'ERR_MAIL_DISABLED' });
+    // Le message d'erreur SMTP est renvoyé tel quel : réservé aux admins, il sert au diagnostic
+    if (!result.success) {
+      return res.status(502).json({ error: 'ERR_MAIL_FAILED', detail: result.error });
+    }
+    res.json({ ok: true, to: req.user.useremail });
+  }
+);
+
+// Échéances des certificats : serveur (HTTPS, WSS, racine, CA) et certificats clients des bornes
+router.get('/admin/certificates', requireRole('admin'), (req, res) => {
+  res.json(
+    getCertificatesStatus({
+      config: getConfig(),
+      configDir: getConfigDir(),
+      localCaCertPath: certAuthority.clientCaPaths().certPath,
+      chargepoints: db.getAllChargepoints(),
+      clientCertPath: (identity) =>
+        certAuthority.hasClientCert(identity)
+          ? certAuthority.getClientCertPaths(identity).certPath
+          : null,
+    })
+  );
+});
+
+// Archive ZIP : base SQLite + certificats critiques (CA locale, certs par borne, CA mTLS) + MANIFEST.txt
+router.get('/admin/db/backup', requireRole('admin'), async (req, res) => {
+  const dateStamp = new Date().toISOString().slice(0, 10);
+  // L'archive contient la CA locale et les clés privées des bornes : dossier temporaire
+  // privé (0700, créé par mkdtemp) et non des fichiers lisibles de tous dans /tmp
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cpadmin-backup-'));
+  const sqlitePath = path.join(tmpDir, 'db.sqlite');
+  const zipPath = path.join(tmpDir, 'backup.zip');
+  const cleanup = () => {
+    fs.rm(tmpDir, { recursive: true, force: true }, () => {});
+  };
+  try {
+    await db.backupDatabase(sqlitePath);
+    const config = getConfig();
+    const { warnings } = await createBackupArchive({
+      sqlitePath,
+      dbEntryName: config.dbname || 'cpadmin.db',
+      outPath: zipPath,
+      config,
+      configDir: getConfigDir(),
+    });
+    for (const w of warnings) logger.warn(`Backup: ${w}`);
+    db.recordDatabaseBackup({ sizeBytes: fs.statSync(zipPath).size });
+  } catch (e) {
+    logger.error(`Backup failed: ${e.message}`);
+    cleanup();
+    return res.status(500).json({ error: 'ERR_BACKUP_FAILED' });
+  }
+  res.download(zipPath, `cpadmin-backup-${dateStamp}.zip`, cleanup);
+});
+
+// ── Nettoyage des données ──
+router.get('/admin/cleanup/stats', requireRole('admin'), (req, res) => {
+  res.json(db.getCleanupStats());
+});
+
+router.delete(
+  '/admin/cleanup/transaction-values',
+  requireRole('admin'),
+  ...validateSchema(schema.AdminCleanupBeforeRequired),
+  (req, res) => {
+    res.json({ deleted: db.deleteTransactionValuesBefore(req.body.before) });
+  }
+);
+
+router.delete(
+  '/admin/cleanup/id-tag-events',
+  requireRole('admin'),
+  ...validateSchema(schema.AdminCleanupBeforeRequired),
+  (req, res) => {
+    res.json({ deleted: db.deleteIdTagEventsBefore(req.body.before) });
+  }
+);
+
+router.delete(
+  '/admin/cleanup/error-events',
+  requireRole('admin'),
+  ...validateSchema(schema.AdminCleanupBeforeRequired),
+  (req, res) => {
+    res.json({ deleted: db.deleteErrorEventsBefore(req.body.before) });
+  }
+);
+
+router.delete(
+  '/admin/cleanup/reservations',
+  requireRole('admin'),
+  ...validateSchema(schema.AdminCleanupBeforeOptional),
+  (req, res) => {
+    res.json({ deleted: db.deleteExpiredReservations(req.body.before || null) });
+  }
+);
+
+router.delete(
+  '/admin/cleanup/notification-log',
+  requireRole('admin'),
+  ...validateSchema(schema.AdminNotificationLogCleanupQuery),
+  (req, res) => {
+    res.json({ deleted: db.deleteNotificationLogBefore(req.query.before) });
+  }
+);
+
+// ── Rétention automatique ──
+// État : activation (et sa source), durées, aperçu de ce que le prochain passage effacerait
+router.get('/admin/retention', requireRole('admin'), (req, res) => {
+  res.json(retention.getRetentionStatus());
+});
+
+// Passage immédiat (rétention active seulement)
+router.post('/admin/retention/run', requireRole('admin'), (req, res) => {
+  if (!retention.getRetentionActivation().enabled) {
+    return res.status(409).json({ error: 'ERR_RETENTION_DISABLED' });
+  }
+  const run = retention.runRetention();
+  res.json({ ...retention.getRetentionStatus(), counts: run.counts });
+});
+
+router.post('/admin/db/vacuum', requireRole('admin'), (req, res) => {
+  db.vacuumDatabase();
+  res.json({ ok: true });
+});
+
+// ── Comparaison des paramètres OCPP entre bornes ──
+router.get(
+  '/admin/chargepoints/compare',
+  requireRole('admin'),
+  ...validateSchema(schema.AdminChargepointsCompareQuery),
+  (req, res) => {
+    const ids = [...new Set(req.query.ids.split(',').map(Number))];
+    const cps = ids.map((id) => db.getChargepointById(id)).filter(Boolean);
+    if (cps.length !== ids.length) {
+      return res.status(404).json({ error: 'ERR_CHARGEPOINT_NOT_FOUND' });
+    }
+    const versions = new Set(cps.map((cp) => cp.ocpp_version || '1.6'));
+    if (versions.size > 1) {
+      return res.status(400).json({ error: 'ERR_MIXED_OCPP_VERSION' });
+    }
+    const version = [...versions][0];
+    const chargepoints = cps.map((cp) => ({
+      id: cp.id,
+      identity: cp.identity,
+      name: cp.cpname,
+      vendor: cp.vendor,
+      model: cp.model,
+    }));
+
+    const rowsMap = new Map();
+    if (version === '2.0.1') {
+      for (const cp of cps) {
+        for (const v of db.getChargepointVariables(cp.id)) {
+          const rowKey = [v.component, v.variable, v.attribute, v.instance].join('|');
+          if (!rowsMap.has(rowKey)) {
+            rowsMap.set(rowKey, {
+              component: v.component,
+              variable: v.variable,
+              attribute: v.attribute,
+              instance: v.instance,
+              sortKey: rowKey,
+              values: {},
+            });
+          }
+          rowsMap.get(rowKey).values[cp.id] = { value: v.value, is_override: !!v.is_override };
+        }
+      }
+    } else {
+      for (const cp of cps) {
+        for (const c of db.getChargepointConfig(cp.id)) {
+          if (!rowsMap.has(c.key)) {
+            rowsMap.set(c.key, { key: c.key, sortKey: c.key, values: {} });
+          }
+          rowsMap.get(c.key).values[cp.id] = { value: c.value, is_override: !!c.is_override };
+        }
+      }
+    }
+
+    const rows = [...rowsMap.values()]
+      .sort((a, b) => a.sortKey.localeCompare(b.sortKey))
+      .map((row) => {
+        // eslint-disable-next-line no-unused-vars
+        const { sortKey, ...rest } = row;
+        const missing = !cps.every((cp) => rest.values[cp.id] !== undefined);
+        const presentValues = cps
+          .filter((cp) => rest.values[cp.id] !== undefined)
+          .map((cp) => rest.values[cp.id].value);
+        const valuesDiffer = new Set(presentValues).size > 1;
+        return { ...rest, diff: missing || valuesDiffer, missing, valuesDiffer };
+      });
+
+    res.json({ version, chargepoints, rows });
+  }
+);
 
 module.exports = router;

@@ -49,9 +49,8 @@ test.describe('Init Config — OCPP 2.0.1', () => {
     await tab.click();
     await page.locator('#initConfigInner').waitFor({ state: 'visible', timeout: 8000 });
 
-    const cascadeBtn = page.locator('#topbarActions button.btn-secondary', {
-      hasText: 'Appliquer',
-    });
+    // Repéré par son action : la langue de l'interface dépend des tests précédents
+    const cascadeBtn = page.locator('#topbarActions [data-onclick="cascadeAllInitVariables()"]');
     await expect(cascadeBtn).toBeVisible({ timeout: 5000 });
   });
 
@@ -67,13 +66,13 @@ test.describe('Init Config — OCPP 2.0.1', () => {
     await tab.click();
     await page.locator('#initConfigInner').waitFor({ state: 'visible', timeout: 8000 });
 
-    const cascadeBtn = page.locator('#topbarActions button.btn-secondary', {
-      hasText: 'Appliquer',
-    });
+    // Repéré par son action : la langue de l'interface dépend des tests précédents
+    const cascadeBtn = page.locator('#topbarActions [data-onclick="cascadeAllInitVariables()"]');
     await cascadeBtn.click();
 
-    const modal = page.locator('#modal, .modal, [role="dialog"]').first();
-    await expect(modal).toBeVisible({ timeout: 5000 });
+    // Confirmation (confirmDialog) : annulée, rien n'est envoyé aux bornes
+    await expect(page.locator('#confirmMessage')).toBeVisible({ timeout: 5000 });
+    await page.locator('#confirmBtnCancel').click();
   });
 
   test('vue 1.6 — hint de description toujours présent', async ({ loggedInPage: page }) => {

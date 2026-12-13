@@ -1,6 +1,6 @@
 'use strict';
 
-const { checkSchema, validationResult } = require('express-validator');
+const { checkSchema, validationResult, matchedData } = require('express-validator');
 const schema = require('../../src/validationSchema');
 
 async function runSchema(schemaObj, body, params = {}, query = {}) {
@@ -137,6 +137,37 @@ describe('validationSchema — ChargePoint', () => {
     });
     expect(result.isEmpty()).toBe(false);
   });
+
+  it.each([['8 caractères', 'abcd1234'], ['16 caractères', 'abcd1234efgh5678'], ['40 caractères', 'a'.repeat(40)]])(
+    'accepts a chargepoint password of %s',
+    async (_label, password) => {
+      const result = await runSchema(schema.ChargePoint, { identity: 'VALIDCP01', mode: 1, site_id: 1, name: 'Station A', password });
+      expect(result.isEmpty()).toBe(true);
+    }
+  );
+
+  it.each([['7 caractères', 'abcd123'], ['41 caractères', 'a'.repeat(41)], ['caractères spéciaux', 'abcd1234!efgh5678']])(
+    'rejects a chargepoint password of %s',
+    async (_label, password) => {
+      const result = await runSchema(schema.ChargePoint, { identity: 'VALIDCP01', mode: 1, site_id: 1, name: 'Station A', password });
+      expect(result.array().map((e) => e.msg)).toContain('VALIDATION_CHARGEPOINT_PASSWORD');
+    }
+  );
+
+  it('accepts password null (suppression du mot de passe) mais matchedData l\'écarte', async () => {
+    const req = {
+      body: { identity: 'VALIDCP01', mode: 1, site_id: 1, name: 'Station A', password: null },
+      params: {},
+      query: {},
+      headers: {},
+    };
+    for (const fn of checkSchema(schema.ChargePoint)) {
+      await new Promise((resolve) => fn(req, {}, resolve));
+    }
+    expect(validationResult(req).isEmpty()).toBe(true);
+    // Raison d'être de `if (req.body.password === null)` dans PUT /chargepoints/:id
+    expect(matchedData(req)).not.toHaveProperty('password');
+  });
 });
 
 // ── Login ──
@@ -174,6 +205,44 @@ describe('validationSchema — IdTag', () => {
   it('fails with special chars in id_tag', async () => {
     const result = await runSchema(schema.IdTag, { id_tag: 'AB-12345' });
     expect(result.isEmpty()).toBe(false);
+  });
+});
+
+describe('validationSchema — catégorie des badges', () => {
+  it('accepte pro / perso et une catégorie absente sur IdTag', async () => {
+    for (const category of ['pro', 'perso', undefined]) {
+      const result = await runSchema(schema.IdTag, { id_tag: 'ABC123DEF456', category });
+      expect(result.isEmpty()).toBe(true);
+    }
+  });
+
+  it('refuse une catégorie inconnue sur IdTag', async () => {
+    const result = await runSchema(schema.IdTag, { id_tag: 'ABC123DEF456', category: 'autre' });
+    expect(result.array().map((e) => e.msg)).toContain('VALIDATION_IDTAG_CATEGORY');
+  });
+
+  it.each(['TransactionsQuery', 'UserTransactionsQuery', 'ReimbursementQuery'])(
+    'valide le filtre category sur %s',
+    async (name) => {
+      const ok = await runSchema(schema[name], {}, {}, { category: 'pro' });
+      expect(ok.isEmpty()).toBe(true);
+      const ko = await runSchema(schema[name], {}, {}, { category: 'x' });
+      expect(ko.array().map((e) => e.msg)).toContain('VALIDATION_IDTAG_CATEGORY');
+    }
+  );
+
+  it('valide les dates et le site du rapport de remboursement', async () => {
+    const ok = await runSchema(
+      schema.ReimbursementQuery,
+      {},
+      {},
+      { site_id: '3', from: '2026-01-01', to: '2026-01-31' }
+    );
+    expect(ok.isEmpty()).toBe(true);
+    const ko = await runSchema(schema.ReimbursementQuery, {}, {}, { site_id: '0', from: 'nope' });
+    expect(ko.array().map((e) => e.msg)).toEqual(
+      expect.arrayContaining(['VALIDATION_SITE_ID', 'VALIDATION_DATE_FROM'])
+    );
   });
 });
 
@@ -448,5 +517,121 @@ describe('validationSchema — EvseDetails', () => {
     const result = await runSchema(schema.EvseDetails, { evse_name: 'A'.repeat(51) });
     expect(result.isEmpty()).toBe(false);
     expect(result.array().map((e) => e.msg)).toContain('VALIDATION_EVSE_NAME');
+  });
+});
+
+// ── StartCharge : evse_id optionnel (OCPP 2.0.1, connectorId numéroté par EVSE) ──
+describe('validationSchema — StartCharge', () => {
+  it('accepte une demande sans evse_id (OCPP 1.6)', async () => {
+    const result = await runSchema(schema.StartCharge, { chargepoint_id: 1, connector_id: 1 });
+    expect(result.isEmpty()).toBe(true);
+  });
+
+  it('accepte un evse_id entier positif (ou null)', async () => {
+    expect((await runSchema(schema.StartCharge, { chargepoint_id: 1, connector_id: 1, evse_id: 2 })).isEmpty()).toBe(true);
+    expect((await runSchema(schema.StartCharge, { chargepoint_id: 1, connector_id: 1, evse_id: null })).isEmpty()).toBe(true);
+  });
+
+  it.each([0, -1, 'abc', 1.5])('refuse evse_id=%p', async (evse_id) => {
+    const result = await runSchema(schema.StartCharge, { chargepoint_id: 1, connector_id: 1, evse_id });
+    expect(result.array().map((e) => e.msg)).toContain('VALIDATION_EVSE_ID');
+  });
+});
+
+// ── Lot B : dates OCPP en date-time complet, ancrage des profils ──
+describe('validationSchema — dates OCPP normalisées (lot B)', () => {
+  const profile = (over = {}) => ({
+    connector_id: 0,
+    profile_purpose: 'TxDefaultProfile',
+    profile_kind: 'Absolute',
+    charging_rate_unit: 'A',
+    schedule_periods: [{ startPeriod: 0, limit: 16 }],
+    ...over,
+  });
+
+  async function sanitized(schemaObj, body) {
+    const req = { body, params: {}, query: {}, headers: {} };
+    for (const fn of checkSchema(schemaObj)) await new Promise((resolve) => fn(req, {}, resolve));
+    return { req, result: validationResult(req) };
+  }
+
+  it('valid_from / valid_to / start_schedule : date seule → date-time complet UTC', async () => {
+    const { req, result } = await sanitized(
+      schema.CreateChargingProfile,
+      profile({ valid_from: '2026-12-01', valid_to: '2027-01-01T10:00:00.000Z', start_schedule: '2026-11-16' })
+    );
+    expect(result.isEmpty()).toBe(true);
+    expect(req.body.valid_from).toBe('2026-12-01T00:00:00Z');
+    expect(req.body.valid_to).toBe('2027-01-01T10:00:00Z');
+    expect(req.body.start_schedule).toBe('2026-11-16T00:00:00Z');
+  });
+
+  it('start_schedule illisible : refusé', async () => {
+    const { result } = await sanitized(schema.CreateChargingProfile, profile({ start_schedule: 'demain' }));
+    expect(result.array().map((e) => e.msg)).toContain('VALIDATION_START_SCHEDULE');
+  });
+
+  it('start_schedule absent ou null : accepté', async () => {
+    expect((await sanitized(schema.CreateChargingProfile, profile())).result.isEmpty()).toBe(true);
+    expect((await sanitized(schema.CreateChargingProfile, profile({ start_schedule: null }))).result.isEmpty()).toBe(true);
+  });
+
+  it('réservation : expiry_date normalisée en date-time complet', async () => {
+    const { req, result } = await sanitized(schema.CreateReservation, {
+      connector_id: 1,
+      id_tag: 'TAG1',
+      expiry_date: '2030-05-01T12:00:00+02:00',
+    });
+    expect(result.isEmpty()).toBe(true);
+    expect(req.body.expiry_date).toBe('2030-05-01T10:00:00Z');
+  });
+
+  it('réservation : expiry_date invalide toujours refusée (sans exception)', async () => {
+    const { result } = await sanitized(schema.CreateReservation, {
+      connector_id: 1,
+      id_tag: 'TAG1',
+      expiry_date: 'bientôt',
+    });
+    expect(result.array().map((e) => e.msg)).toContain('VALIDATION_EXPIRY_DATE');
+  });
+});
+
+// ── Lot 3 : rôle global aligné sur la base, désactivation, export par salarié ──
+describe('validationSchema — comptes (lot 3)', () => {
+  it('rôle global : admin ou user seulement (« manager » est un rôle de site)', async () => {
+    for (const role of ['admin', 'user']) {
+      expect((await runSchema(schema.UserRole, { role })).isEmpty()).toBe(true);
+    }
+    const res = await runSchema(schema.UserRole, { role: 'manager' });
+    expect(res.array().map((e) => e.msg)).toContain('VALIDATION_USER_ROLE');
+  });
+
+  it('désactivation : booléen strict', async () => {
+    expect((await runSchema(schema.UserDisabled, { disabled: true })).isEmpty()).toBe(true);
+    expect((await runSchema(schema.UserDisabled, { disabled: false })).isEmpty()).toBe(true);
+    for (const disabled of ['yes', 2, undefined]) {
+      const res = await runSchema(schema.UserDisabled, { disabled });
+      expect(res.array().map((e) => e.msg)).toContain('VALIDATION_USER_DISABLED');
+    }
+  });
+
+  it('export des sessions : filtre user_id entier positif', async () => {
+    expect((await runSchema(schema.TransactionsQuery, {}, {}, { user_id: '12' })).isEmpty()).toBe(true);
+    const res = await runSchema(schema.TransactionsQuery, {}, {}, { user_id: 'abc' });
+    expect(res.array().map((e) => e.msg)).toContain('VALIDATION_USER_ID');
+  });
+});
+
+describe('validationSchema — correction du badge (lot 4)', () => {
+  it('badge entier positif et motif de 3 à 500 caractères', async () => {
+    expect((await runSchema(schema.BadgeCorrection, { id_tag_id: 3, reason: 'badge prêté' })).isEmpty()).toBe(true);
+    const short = await runSchema(schema.BadgeCorrection, { id_tag_id: 3, reason: '  a ' });
+    expect(short.array().map((e) => e.msg)).toContain('VALIDATION_CORRECTION_REASON');
+    const missing = await runSchema(schema.BadgeCorrection, { id_tag_id: 'x' });
+    expect(missing.array().map((e) => e.msg)).toEqual(
+      expect.arrayContaining(['VALIDATION_CORRECTION_TAG', 'VALIDATION_CORRECTION_REASON'])
+    );
+    const long = await runSchema(schema.BadgeCorrection, { id_tag_id: 3, reason: 'x'.repeat(501) });
+    expect(long.isEmpty()).toBe(false);
   });
 });

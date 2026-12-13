@@ -48,6 +48,7 @@ function runMigrations(db) {
   const files = getMigrationFiles();
   const applied = new Set(getAppliedMigrations(db));
   const pending = files.filter((f) => !applied.has(f));
+  warnUnknownMigrations(files, applied);
 
   if (pending.length === 0) {
     logger.debug('Migration: up-to-date');
@@ -71,6 +72,47 @@ function runMigrations(db) {
 }
 
 /**
+ * Migrations présentes en base mais absentes du dossier migrations/ : la base a été mise à jour
+ * par une version plus récente de l'application (retour à une image Docker plus ancienne, par
+ * exemple). Le code peut alors ne pas connaître des colonnes ou tables de la base.
+ */
+function findUnknownMigrations(files, applied) {
+  const known = new Set(files);
+  return [...applied].filter((f) => !known.has(f)).sort();
+}
+
+function warnUnknownMigrations(files, applied) {
+  const unknown = findUnknownMigrations(files, applied);
+  if (unknown.length > 0) {
+    logger.warn(
+      `Database schema is newer than this version of the application: ` +
+        `unknown migration(s) ${unknown.join(', ')}. Use the application version that matches the database.`
+    );
+  }
+}
+
+/**
+ * État du schéma, pour la page d'administration : dernière migration appliquée (par nom, donc la
+ * plus récente), nombre de migrations en base et connues du code, migrations inconnues du code.
+ */
+function getSchemaStatus(db) {
+  const files = getMigrationFiles();
+  const rows = db
+    .prepare('SELECT filename, applied_at FROM schema_migrations ORDER BY filename')
+    .all();
+  const latest = rows.length > 0 ? rows[rows.length - 1] : null;
+  return {
+    latest: latest ? { filename: latest.filename, appliedAt: latest.applied_at } : null,
+    applied: rows.length,
+    known: files.length,
+    unknownInDb: findUnknownMigrations(
+      files,
+      rows.map((r) => r.filename)
+    ),
+  };
+}
+
+/**
  * Initialise une nouvelle base de données vierge :
  * applique le schéma initial complet (001) et marque toutes les migrations comme appliquées.
  */
@@ -88,4 +130,4 @@ function initNewDatabase(db) {
   logger.info(`New database initialized (${files.length} migrations marked as applied)`);
 }
 
-module.exports = { runMigrations, initNewDatabase };
+module.exports = { runMigrations, initNewDatabase, getSchemaStatus };

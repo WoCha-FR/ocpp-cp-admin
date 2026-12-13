@@ -33,6 +33,7 @@ const ENV_OVERRIDES = [
   { env: 'CPADMIN_TRUST_PROXY', path: ['webui', 'trustProxy'] },
   { env: 'CPADMIN_OCPP_WS_URL', path: ['ocpp', 'ocppWsUrl'] },
   { env: 'CPADMIN_OCPP_WSS_URL', path: ['ocpp', 'wss', 'ocppWsUrl'] },
+  { env: 'CPADMIN_OCPP_WSS_ROOT_CA_FILE', path: ['ocpp', 'wss', 'rootCaFile'] },
   { env: 'CPADMIN_DIAGNOSTICS_URL', path: ['ocpp', 'diagnosticsLocation'] },
   // ── Secrets ──
   { env: 'CPADMIN_SESSION_SECRET', path: ['webui', 'sessionSecret'], type: 'string' },
@@ -91,11 +92,31 @@ const ENV_OVERRIDES = [
   // ── Comportement OCPP ──
   { env: 'CPADMIN_OCPP_STRICT_MODE', path: ['ocpp', 'strictMode'] },
   { env: 'CPADMIN_OCPP_CALL_TIMEOUT', path: ['ocpp', 'callTimeoutSeconds'] },
+  { env: 'CPADMIN_OCPP_WS_RATE_LIMIT', path: ['ocpp', 'wsRateLimitPerMinute'] },
   { env: 'CPADMIN_OCPP_AUTO_ADD', path: ['ocpp', 'autoAddUnknownChargepoints'] },
   { env: 'CPADMIN_OCPP_PENDING_UNKNOWN', path: ['ocpp', 'pendingUnknownChargepoints'] },
   { env: 'CPADMIN_OCPP_V16_ENABLED', path: ['ocpp', 'v16', 'enabled'] },
+  {
+    env: 'CPADMIN_OCPP_V16_ENFORCE_SECURITY_PROFILE',
+    path: ['ocpp', 'v16', 'enforceSecurityProfile'],
+  },
   { env: 'CPADMIN_OCPP_V201_ENABLED', path: ['ocpp', 'v201', 'enabled'] },
+  {
+    env: 'CPADMIN_OCPP_V201_ENFORCE_SECURITY_PROFILE',
+    path: ['ocpp', 'v201', 'enforceSecurityProfile'],
+  },
+  { env: 'CPADMIN_OCPP_TRUST_PROXY_PROTO', path: ['ocpp', 'trustProxyProto'] },
   { env: 'CPADMIN_OCPP_WSS_ENABLED', path: ['ocpp', 'wss', 'enabled'] },
+  { env: 'CPADMIN_OCPP_WSS_PROXY_PROTOCOL', path: ['ocpp', 'wss', 'proxyProtocol'] },
+  // ── Rétention des données (durées en jours, 0 = jamais) ──
+  { env: 'CPADMIN_RETENTION_ENABLED', path: ['retention', 'enabled'] },
+  { env: 'CPADMIN_RETENTION_OCPP_MESSAGES_DAYS', path: ['retention', 'ocppMessagesDays'] },
+  { env: 'CPADMIN_RETENTION_REJECTIONS_DAYS', path: ['retention', 'rejectionsDays'] },
+  { env: 'CPADMIN_RETENTION_ERROR_EVENTS_DAYS', path: ['retention', 'errorEventsDays'] },
+  { env: 'CPADMIN_RETENTION_RESERVATIONS_DAYS', path: ['retention', 'reservationsDays'] },
+  { env: 'CPADMIN_RETENTION_NOTIFICATIONS_DAYS', path: ['retention', 'notificationsDays'] },
+  { env: 'CPADMIN_RETENTION_METER_VALUES_DAYS', path: ['retention', 'meterValuesDays'] },
+  { env: 'CPADMIN_RETENTION_SESSIONS_DAYS', path: ['retention', 'sessionsDays'] },
   // ── Configuration générale ──
   { env: 'CPADMIN_LOGLEVEL', path: ['loglevel'] },
   { env: 'CPADMIN_LANGUAGE', path: ['language'] },
@@ -206,7 +227,7 @@ const CONFIG_FIELDS = [
     key: 'loglevel',
     section: 'general',
     type: 'select',
-    choices: ['error', 'warn', 'info', 'debug'],
+    choices: ['error', 'warn', 'info', 'debug', 'trace'],
     required: false,
     sensitive: false,
   },
@@ -268,6 +289,13 @@ const CONFIG_FIELDS = [
     sensitive: false,
   },
   {
+    key: 'ocpp.wsRateLimitPerMinute',
+    section: 'ocpp',
+    type: 'number',
+    required: false,
+    sensitive: false,
+  },
+  {
     key: 'ocpp.autoAddUnknownChargepoints',
     section: 'ocpp',
     type: 'boolean',
@@ -276,6 +304,13 @@ const CONFIG_FIELDS = [
   },
   {
     key: 'ocpp.pendingUnknownChargepoints',
+    section: 'ocpp',
+    type: 'boolean',
+    required: false,
+    sensitive: false,
+  },
+  {
+    key: 'ocpp.trustProxyProto',
     section: 'ocpp',
     type: 'boolean',
     required: false,
@@ -293,6 +328,13 @@ const CONFIG_FIELDS = [
   { key: 'ocpp.wss.wssPort', section: 'ocpp', type: 'number', required: false, sensitive: false },
   {
     key: 'ocpp.wss.strictClientCert',
+    section: 'ocpp',
+    type: 'boolean',
+    required: false,
+    sensitive: false,
+  },
+  {
+    key: 'ocpp.wss.proxyProtocol',
     section: 'ocpp',
     type: 'boolean',
     required: false,
@@ -328,6 +370,48 @@ const CONFIG_FIELDS = [
     sensitive: false,
   },
   { key: 'ocpp.wss.caFile', section: 'ocpp', type: 'string', required: false, sensitive: false },
+  {
+    key: 'ocpp.wss.rootCaFile',
+    section: 'ocpp',
+    type: 'string',
+    required: false,
+    sensitive: false,
+  },
+  {
+    key: 'ocpp.wss.clientCa.certFile',
+    section: 'ocpp',
+    type: 'string',
+    required: false,
+    sensitive: false,
+  },
+  {
+    key: 'ocpp.wss.clientCa.keyFile',
+    section: 'ocpp',
+    type: 'string',
+    required: false,
+    sensitive: false,
+  },
+  {
+    key: 'ocpp.wss.clientCa.certValidityDays',
+    section: 'ocpp',
+    type: 'number',
+    required: false,
+    sensitive: false,
+  },
+  {
+    key: 'ocpp.v16.enforceSecurityProfile',
+    section: 'ocpp',
+    type: 'boolean',
+    required: false,
+    sensitive: false,
+  },
+  {
+    key: 'ocpp.v201.enforceSecurityProfile',
+    section: 'ocpp',
+    type: 'boolean',
+    required: false,
+    sensitive: false,
+  },
   // ── Notifications ──
   {
     key: 'notifs.authRejectThreshold',
@@ -456,6 +540,63 @@ const CONFIG_FIELDS = [
     required: false,
     sensitive: false,
   },
+  // ── Rétention des données ──
+  {
+    key: 'retention.enabled',
+    section: 'retention',
+    type: 'boolean',
+    required: false,
+    sensitive: false,
+  },
+  {
+    key: 'retention.ocppMessagesDays',
+    section: 'retention',
+    type: 'number',
+    required: false,
+    sensitive: false,
+  },
+  {
+    key: 'retention.rejectionsDays',
+    section: 'retention',
+    type: 'number',
+    required: false,
+    sensitive: false,
+  },
+  {
+    key: 'retention.errorEventsDays',
+    section: 'retention',
+    type: 'number',
+    required: false,
+    sensitive: false,
+  },
+  {
+    key: 'retention.reservationsDays',
+    section: 'retention',
+    type: 'number',
+    required: false,
+    sensitive: false,
+  },
+  {
+    key: 'retention.notificationsDays',
+    section: 'retention',
+    type: 'number',
+    required: false,
+    sensitive: false,
+  },
+  {
+    key: 'retention.meterValuesDays',
+    section: 'retention',
+    type: 'number',
+    required: false,
+    sensitive: false,
+  },
+  {
+    key: 'retention.sessionsDays',
+    section: 'retention',
+    type: 'number',
+    required: false,
+    sensitive: false,
+  },
   // ── Métriques ──
   {
     key: 'metrics.bearerToken',
@@ -502,6 +643,43 @@ function deepSet(obj, dotPath, value) {
   o[keys[keys.length - 1]] = value;
 }
 
+function deepDelete(obj, dotPath) {
+  const keys = dotPath.split('.');
+  const parent = keys.slice(0, -1).reduce((o, k) => (o != null ? o[k] : undefined), obj);
+  if (parent != null && typeof parent === 'object') delete parent[keys[keys.length - 1]];
+}
+
+// Applique au contenu brut du fichier de configuration les valeurs envoyées par l'éditeur. L'éditeur
+// envoie TOUS les champs, y compris ceux laissés vides parce qu'absents du fichier : un nombre vide
+// retire la clé (la valeur par défaut s'applique) au lieu d'écrire 0 (« jamais » pour la rétention,
+// « sans limite » pour wsRateLimitPerMinute…).
+function applyConfigEdits(rawFile, body) {
+  for (const [key, value] of Object.entries(body)) {
+    const field = CONFIG_FIELDS.find((f) => f.key === key);
+    if (!field) continue;
+    let casted;
+    if (field.type === 'boolean') {
+      casted = value === true || value === 'true';
+    } else if (field.type === 'number') {
+      if (value === undefined || value === null || String(value).trim() === '') {
+        deepDelete(rawFile, key);
+        continue;
+      }
+      casted = Number(value);
+      if (Number.isNaN(casted)) continue;
+    } else if (field.type === 'csv-array') {
+      casted = String(value ?? '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+    } else {
+      casted = value == null ? null : String(value);
+    }
+    deepSet(rawFile, key, casted);
+  }
+  return rawFile;
+}
+
 module.exports = {
   loadConfig,
   getConfig,
@@ -511,5 +689,6 @@ module.exports = {
   CONFIG_FIELDS,
   deepGet,
   deepSet,
+  applyConfigEdits,
   castEnvValue,
 };

@@ -54,7 +54,8 @@ function getPushMeta(event, data) {
       icon: '❌',
       tag: `connector-unavailable-${data.identity}-${data.connector_id}`,
     },
-    connector_error: { icon: '⚠️', tag: `error-${data.identity}-${data.connector_id}` },
+    connector_error: { icon: '⛔', tag: `error-${data.identity}-${data.connector_id}` },
+    connector_warning: { icon: '⚠️', tag: `warning-${data.identity}-${data.connector_id}` },
     site_transaction_started: {
       icon: '➡️',
       tag: `site-tx-start-${data.identity}-${data.connector_id}`,

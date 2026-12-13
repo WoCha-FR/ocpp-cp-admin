@@ -1,6 +1,6 @@
 'use strict';
 
-const { deepGet, deepSet, castEnvValue } = require('../../src/config');
+const { deepGet, deepSet, castEnvValue, applyConfigEdits } = require('../../src/config');
 
 describe('config — deepGet', () => {
   const obj = { a: { b: { c: 42 } }, x: 'hello' };
@@ -97,5 +97,47 @@ describe('config — castEnvValue', () => {
 
   it('csv-array with single value returns single-element array', () => {
     expect(castEnvValue('server_started', 'csv-array')).toEqual(['server_started']);
+  });
+});
+
+// RET-02 : l'éditeur envoie tous les champs, y compris ceux laissés vides car absents du fichier
+describe('config — applyConfigEdits (éditeur de configuration)', () => {
+  it('un nombre vide absent du fichier reste absent (la valeur par défaut s’applique, pas 0)', () => {
+    const raw = applyConfigEdits(
+      { ocpp: { wsPort: 9000 } },
+      { 'retention.sessionsDays': '', 'retention.meterValuesDays': '', 'ocpp.wsRateLimitPerMinute': '' }
+    );
+    expect(deepGet(raw, 'retention.sessionsDays')).toBeUndefined();
+    expect(deepGet(raw, 'ocpp.wsRateLimitPerMinute')).toBeUndefined();
+    expect(raw).toEqual({ ocpp: { wsPort: 9000 } });
+  });
+
+  it('un nombre vidé retire la clé présente (retour à la valeur par défaut)', () => {
+    const raw = applyConfigEdits(
+      { retention: { sessionsDays: 0, ocppMessagesDays: 30 } },
+      { 'retention.sessionsDays': '  ', 'retention.ocppMessagesDays': null }
+    );
+    expect(raw.retention).toEqual({});
+  });
+
+  it('nombres saisis : convertis, 0 explicite conservé, valeur invalide ignorée', () => {
+    const raw = applyConfigEdits(
+      { retention: { rejectionsDays: 365 } },
+      { 'retention.sessionsDays': '30', 'retention.meterValuesDays': '0', 'retention.rejectionsDays': 'abc' }
+    );
+    expect(raw.retention).toEqual({ sessionsDays: 30, meterValuesDays: 0, rejectionsDays: 365 });
+  });
+
+  it('booléens, listes et chaînes inchangés ; clé inconnue ignorée', () => {
+    const raw = applyConfigEdits(
+      {},
+      {
+        'retention.enabled': 'true',
+        'ocpp.wss.enabled': false,
+        'ocpp.host': '0.0.0.0',
+        'not.a.field': 'x',
+      }
+    );
+    expect(raw).toEqual({ retention: { enabled: true }, ocpp: { wss: { enabled: false }, host: '0.0.0.0' } });
   });
 });

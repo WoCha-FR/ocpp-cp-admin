@@ -8,8 +8,25 @@ const {
   registerCallClientImpl,
   registerHandlersFn,
   debounceAvailabilityNotif,
+  checkConnectorErrorCooldown,
   pendingRemoteStarts,
 } = require('./ocpp-common');
+const {
+  lastKnownMeterStop,
+  pickRecoveryCandidate,
+  resolveStopReason201,
+  extractMeterEnergy,
+  parseHeartbeatInterval,
+} = require('./txRecovery');
+const { parseSampledValues } = require('./meterSamples');
+const {
+  isGeneratedTag,
+  registerPendingRemoteStart,
+  findPendingRemoteStart,
+} = require('./remoteStarts');
+const { toIsoDateTime, pushChargingProfiles } = require('./chargingProfiles');
+const { buildSetVariableData } = require('./ocppVariables');
+const { startBlockReason } = require('./chargepointPolicy');
 
 // ── Constantes ──
 
@@ -39,21 +56,45 @@ const TRIGGER_TO_START_SOURCE = {
   EVDetected: 'local',
 };
 
-// triggerReason → stop_reason
-const TRIGGER_TO_STOP_REASON = {
-  Remote: 'Remote',
-  Local: 'Local',
-  EVDisconnected: 'EVDisconnected',
-  HardReset: 'HardReset',
-  SoftReset: 'SoftReset',
-  PowerLoss: 'PowerLoss',
-  Deauthorized: 'DeAuthorized',
-  EmergencyStop: 'EmergencyStop',
-  ImmediateReset: 'HardReset',
-  StoppedByEV: 'EVDisconnected',
+// Source d'une session démarrée par la borne (hors démarrage à distance). Un jeton présent
+// l'emporte sur le déclencheur : en « badge puis câble », le Started porte CablePluggedIn ET le
+// badge ; le classer « local » sautait aussi le contrôle du badge en mode 1 (badge inconnu
+// accepté, ex. session démarrée hors ligne). NoAuthorization = aucun jeton réel.
+function startSourceFor(triggerReason, idToken) {
+  if (idToken?.idToken && idToken.type !== 'NoAuthorization') return 'rfid';
+  return TRIGGER_TO_START_SOURCE[triggerReason] || 'rfid';
+}
+
+// LogStatusNotification 2.0.1 → statut affiché par l'interface (vocabulaire 1.6)
+const LOG_UPLOAD_UI_STATUS = {
+  Uploaded: 'Uploaded',
+  UploadFailure: 'UploadFailed',
+  BadMessage: 'UploadFailed',
+  NotSupportedOperation: 'UploadFailed',
+  PermissionDenied: 'UploadFailed',
 };
 
+// FirmwareStatusNotification 2.0.1 : statuts finaux notifiés (succès + tous les échecs)
+const FIRMWARE_NOTIFY_STATUSES = new Set([
+  'Installed',
+  'InstallationFailed',
+  'DownloadFailed',
+  'InstallVerificationFailed',
+  'InvalidSignature',
+]);
+
+// La raison d'arrêt se lit dans transactionInfo.stoppedReason (repli sur triggerReason) :
+// voir resolveStopReason201 dans txRecovery.js
+
 // ── Utilitaires ──
+
+// Statuts de connecteur (vocabulaire normalisé) dont on peut passer à « Occupied » par un nouveau
+// branchement ; null = premier statut connu (ex. reconnexion avec un véhicule déjà branché).
+// Preparing / Finishing / Charging / Suspended* : véhicule déjà branché, session déjà vue.
+const NEW_PLUG_IN_FROM = new Set(['Available', 'Unavailable', 'Reserved', 'Faulted']);
+function isNewPlugIn(previousStatus) {
+  return previousStatus == null || NEW_PLUG_IN_FROM.has(previousStatus);
+}
 
 function sanitizeText(value, maxLen) {
   if (value == null) return null;
@@ -70,93 +111,291 @@ function sanitizeText(value, maxLen) {
   return normalized.slice(0, maxLen);
 }
 
-function parseSampledValues(sampledValues = []) {
-  let powerW = null,
-    energyWh = null,
-    powerOffered = null;
-  let socValue = null,
-    currentOffered = null;
-  let currentL1 = null,
-    currentL2 = null,
-    currentL3 = null;
-  let tempValue = null;
-  let voltageL1 = null,
-    voltageL2 = null,
-    voltageL3 = null;
-  let freqValue = null;
+// ── Valeurs relevées par NotifyReport pendant la séquence d'initialisation ──
+// La base garde la valeur voulue d'une variable verrouillée (override) : l'étape 5 compare donc
+// à ce relevé pour ne renvoyer que si la borne a autre chose. identity → Map(clé → valeur)
+const reportedVariables = new Map();
+function reportedVariableKey(component, variable, attribute, instance, evseId, connectorId) {
+  return [
+    component,
+    variable,
+    attribute || 'Actual',
+    instance || '',
+    evseId || 0,
+    connectorId || 0,
+  ].join('|');
+}
 
-  for (const sv of sampledValues) {
-    const val = parseFloat(sv.value);
-    if (isNaN(val)) continue;
-    const measurand = sv.measurand || 'Energy.Active.Import.Register';
-    const phase = sv.phase || null;
-    const unit = sv.unitOfMeasure?.unit || '';
+// ── Défauts de connecteur 2.0.1 ──
+// StatusNotification n'a pas d'errorCode en 2.0.1 : le code technique arrive dans un NotifyEvent
+// Connector.Problem / EVSE.Problem (techCode), avant ou après le statut Faulted selon la borne.
+// Les deux sont fusionnés en une seule entrée « Erreur connecteur » (status_error), comme en 1.6.
+const FAULT_MERGE_WINDOW_MS = 60 * 1000;
+const FAULT_NOTIF_DELAY_MS = 5 * 1000; // attente du message complémentaire (code ou Faulted)
+const recentFaults = new Map(); // `${identity}:${evseId}` → { eventId, connectorId, status, errorCode, info, at, notified, timer }
 
-    switch (measurand) {
-      case 'Energy.Active.Import.Register':
-        energyWh = unit === 'kWh' ? val * 1000 : val;
-        break;
-      case 'Power.Active.Import':
-        powerW = unit === 'kW' ? val * 1000 : val;
-        break;
-      case 'Power.Offered':
-        powerOffered = unit === 'kW' ? val * 1000 : val;
-        break;
-      case 'SoC':
-        socValue = val;
-        break;
-      case 'Current.Offered':
-        currentOffered = val;
-        break;
-      case 'Current.Import':
-        if (!phase || phase === 'L1') currentL1 = val;
-        else if (phase === 'L2') currentL2 = val;
-        else if (phase === 'L3') currentL3 = val;
-        break;
-      case 'Temperature':
-        tempValue = val;
-        break;
-      case 'Voltage':
-        if (!phase || phase === 'L1' || phase === 'L1-N') voltageL1 = val;
-        else if (phase === 'L2' || phase === 'L2-N') voltageL2 = val;
-        else if (phase === 'L3' || phase === 'L3-N') voltageL3 = val;
-        break;
-      case 'Frequency':
-        freqValue = val;
-        break;
-    }
+function getRecentFault(identity, evseId) {
+  const key = `${identity}:${evseId}`;
+  const fault = recentFaults.get(key);
+  if (!fault) return null;
+  if (Date.now() - fault.at > FAULT_MERGE_WINDOW_MS) {
+    if (fault.timer) clearTimeout(fault.timer);
+    recentFaults.delete(key);
+    return null;
   }
+  return fault;
+}
+
+function clearRecentFault(identity, evseId) {
+  const key = `${identity}:${evseId}`;
+  const fault = recentFaults.get(key);
+  if (fault?.timer) clearTimeout(fault.timer);
+  recentFaults.delete(key);
+}
+
+// Notification d'un défaut (une seule par défaut, anti-rebond partagé avec la 1.6) :
+// connector_error si l'EVSE est passé Faulted (panne bloquante), connector_warning sinon
+// (Problem signalé sans Faulted : la borne peut continuer à fonctionner)
+function notifyConnectorFault(identity, fault) {
+  if (fault.timer) {
+    clearTimeout(fault.timer);
+    fault.timer = null;
+  }
+  if (fault.notified) return;
+  fault.notified = true;
+  const event = fault.status === 'Faulted' ? 'connector_error' : 'connector_warning';
+  fault.notifiedEvent = event;
+  const errorCode = fault.errorCode || (event === 'connector_error' ? 'Faulted' : 'Problem');
+  if (!checkConnectorErrorCooldown(identity, fault.connectorId, `${event}:${errorCode}`)) return;
+  const cp = db.getChargepointByIdentity(identity);
+  const connectors = cp ? db.getConnectorsByChargepoint(cp.id) : [];
+  notifications
+    .emit(
+      event,
+      {
+        identity,
+        connector_id: fault.connectorId,
+        status: fault.status ?? null,
+        error_code: errorCode,
+        // techCode = code fournisseur en 2.0.1 : signification tirée du dictionnaire
+        vendor_error_label: fault.errorCode
+          ? (db.lookupVendorErrorCode(cp?.vendor, cp?.model, fault.errorCode)?.label ?? null)
+          : null,
+        info: fault.info || null,
+        cp_name: cp?.cpname ?? null,
+        cn_name:
+          connectors.find((c) => c.connector_id === fault.connectorId)?.connector_name ?? null,
+        site_name: cp?.site_name ?? null,
+      },
+      { siteId: cp?.site_id ?? null }
+    )
+    .catch(() => {});
+}
+
+// StatusNotification Faulted : complète l'entrée créée par un Problem reçu juste avant, sinon
+// crée l'entrée sans code et diffère la notification pour laisser arriver le techCode
+function recordFaultedStatus(identity, cp, evseId, connectorId) {
+  const existing = getRecentFault(identity, evseId);
+  if (existing) {
+    if (existing.status !== 'Faulted') {
+      existing.status = 'Faulted';
+      db.updateErrorEvent(existing.eventId, { status: 'Faulted' });
+      // Problem déjà notifié comme avertissement : le passage en Faulted en fait une panne
+      if (existing.notified && existing.notifiedEvent !== 'connector_error') {
+        existing.notified = false;
+        notifyConnectorFault(identity, existing);
+      }
+    }
+    return false;
+  }
+  const eventId = db.insertErrorEvent(cp.id, 'status_error', {
+    ocpp_version: '2.0.1',
+    evse_id: evseId,
+    connector_id: connectorId,
+    status: 'Faulted',
+  });
+  const fault = {
+    eventId,
+    connectorId,
+    status: 'Faulted',
+    errorCode: null,
+    info: null,
+    at: Date.now(),
+    notified: false,
+    timer: null,
+  };
+  fault.timer = setTimeout(() => notifyConnectorFault(identity, fault), FAULT_NOTIF_DELAY_MS);
+  fault.timer.unref?.();
+  recentFaults.set(`${identity}:${evseId}`, fault);
+  return true;
+}
+
+// NotifyEvent Connector/EVSE.Problem = true : code technique du défaut
+function recordProblemEvent(identity, cp, ev) {
+  const evseId = ev.component.evse.id;
+  const connectorId = ev.component.evse.connectorId ?? null;
+  const errorCode = sanitizeText(ev.techCode, 50);
+  const info = sanitizeText(ev.techInfo, 500);
+  const existing = getRecentFault(identity, evseId);
+  if (existing && !existing.errorCode) {
+    existing.errorCode = errorCode;
+    existing.info = info;
+    db.updateErrorEvent(existing.eventId, {
+      error_code: errorCode,
+      info,
+      connector_id: connectorId,
+    });
+    notifyConnectorFault(identity, existing);
+    return;
+  }
+  if (existing && existing.errorCode === errorCode) return; // même défaut déjà enregistré
+  const eventId = db.insertErrorEvent(cp.id, 'status_error', {
+    ocpp_version: '2.0.1',
+    evse_id: evseId,
+    connector_id: connectorId,
+    component: ev.component.name,
+    variable: ev.variable.name,
+    error_code: errorCode,
+    info,
+  });
+  if (existing?.timer) clearTimeout(existing.timer);
+  const fault = {
+    eventId,
+    connectorId: connectorId ?? 1,
+    status: null,
+    errorCode,
+    info,
+    at: Date.now(),
+    notified: false,
+    timer: null,
+  };
+  // Notification différée : un StatusNotification Faulted peut suivre le Problem (→ panne) ;
+  // sans lui, c'est un avertissement
+  fault.timer = setTimeout(() => notifyConnectorFault(identity, fault), FAULT_NOTIF_DELAY_MS);
+  fault.timer.unref?.();
+  recentFaults.set(`${identity}:${evseId}`, fault);
+}
+
+function isProblemEvent(ev) {
+  return (
+    ev?.variable?.name === 'Problem' &&
+    ['Connector', 'EVSE'].includes(ev.component?.name) &&
+    ev.component?.evse?.id != null
+  );
+}
+
+// idTokenInfo avec cacheExpiryDateTime quand le tag en base a une date d'expiration
+// (équivalent 2.0.1 de idTagInfo.expiryDate en 1.6 — `expiryDate` n'existe pas dans IdTokenInfoType)
+function buildIdTokenInfo(status, tag) {
   return {
-    powerW,
-    energyWh,
-    powerOffered,
-    socValue,
-    currentOffered,
-    currentL1,
-    currentL2,
-    currentL3,
-    tempValue,
-    voltageL1,
-    voltageL2,
-    voltageL3,
-    freqValue,
+    status,
+    ...(tag && tag.expiry_date ? { cacheExpiryDateTime: toIsoDateTime(tag.expiry_date) } : {}),
   };
 }
 
-// Extract energy (Wh) from a OCPP 2.0.1 meterValue array (first Energy.Active.Import.Register)
-function extractMeterEnergy(meterValue = []) {
-  for (const mv of meterValue) {
-    for (const sv of mv.sampledValue || []) {
-      if ((sv.measurand || 'Energy.Active.Import.Register') === 'Energy.Active.Import.Register') {
-        const v = parseFloat(sv.value);
-        if (!isNaN(v)) {
-          const unit = sv.unitOfMeasure?.unit || '';
-          return unit === 'kWh' ? v * 1000 : v;
-        }
+// ── Badge présenté pendant une transaction (TransactionEvent Updated avec idToken) ──
+// Cas nominal 2.0.1 : « câble branché d'abord » → Started(CablePluggedIn) sans idToken, puis le
+// badge est présenté : Updated(Authorized, idToken). Le CSMS doit contrôler le badge et répondre
+// idTokenInfo (la borne coupe la session si le statut n'est pas Accepted), et rattacher le badge
+// à la transaction (attribution à l'utilisateur, tarif, remboursement).
+// Cas « démarrage à distance, câble branché d'abord » (F02) : la transaction existe déjà, la
+// borne envoie Updated(RemoteStart, remoteStartId, idToken) avec le badge du démarrage à
+// distance (souvent un badge généré ADMIN / MGR-x / WEB-x) → `isRemoteStart` : accepté et
+// rattaché sans contrôle, comme un Started(RemoteStart).
+// Retourne l'idTokenInfo à renvoyer à la borne.
+function evaluateIdTokenOnUpdate({
+  cp,
+  tx,
+  txId,
+  idToken,
+  identity,
+  chargepointId,
+  isRemoteStart = false,
+  remoteSource = null,
+}) {
+  const idTag = idToken.idToken;
+  const tokenType = idToken.type || null;
+
+  // Même badge que celui de la session : déjà contrôlé au démarrage (ex. arrêt par le même badge)
+  if (tx.id_tag && tx.id_tag === idTag) return buildIdTokenInfo('Accepted', null);
+
+  let authStatus = 'Accepted';
+  let authReason = null;
+  let authTag = null;
+  // Même règle qu'au démarrage : seul le mode 1 (badge contrôlé par le CSMS) refuse un badge,
+  // et une borne sans site refuse tout
+  if (cp.mode === 1 && !isRemoteStart) {
+    if (isGeneratedTag(idTag)) {
+      authStatus = 'Blocked';
+      authReason = 'auto_tag_rfid';
+    } else {
+      const authResult = db.authorizeIdTag(idTag, cp.site_id, tokenType);
+      authStatus = authResult.status;
+      authReason = authResult.reason;
+      authTag = authResult.tag;
+    }
+  }
+  const blockReason = startBlockReason(cp);
+  if (blockReason) {
+    authStatus = 'Blocked';
+    authReason = blockReason;
+  }
+
+  if (authStatus !== 'Accepted') {
+    if (chargepointId) {
+      db.addIdTagEvent(chargepointId, null, idTag, authStatus, authReason, 'authorize');
+    }
+    broadcast(
+      'auth_rejected',
+      {
+        identity,
+        id_tag: idTag,
+        status: authStatus,
+        reason: authReason,
+        source: 'authorize',
+        cp_name: cp.cpname ?? null,
+      },
+      cp.site_id ?? null
+    );
+    trackRepeatedAuthReject(idTag, identity, cp);
+    return buildIdTokenInfo(authStatus, authTag);
+  }
+
+  // Badge accepté sur une transaction démarrée sans identification : on le rattache
+  if (!tx.id_tag) {
+    // Session ouverte au branchement (source « local ») : le badge en devient la source
+    const lateSource = isRemoteStart ? remoteSource || 'remote' : 'rfid';
+    const changed = db.setTransactionIdTag(cp.id, txId, idTag, tokenType, lateSource);
+    if (changed > 0) {
+      tx.id_tag = idTag;
+      logger.info(`[2.0.1] Transaction ${txId} on ${identity}: badge ${idTag} attached`);
+      const tag = db.getIdTagByTag(idTag, cp.site_id);
+      if (tag?.user_id) {
+        const connectors = db.getConnectorsByChargepoint(cp.id);
+        notifications
+          .emit(
+            'transaction_started',
+            {
+              identity,
+              connector_id: tx.connector_id,
+              transaction_id: txId,
+              cp_name: cp.cpname ?? null,
+              cn_name:
+                connectors.find((c) => c.connector_id === tx.connector_id)?.connector_name ?? null,
+              site_name: cp.site_name ?? null,
+            },
+            { userId: tag.user_id }
+          )
+          .catch(() => {});
+      }
+      if (tx.evse_id != null) {
+        const reserved = db.startUsingReservationByEvseAndIdTag(cp.id, tx.evse_id, idTag);
+        if (reserved > 0)
+          broadcast('reservation_updated', { chargepoint_id: cp.id }, cp.site_id ?? null);
       }
     }
   }
-  return null;
+  return buildIdTokenInfo('Accepted', authTag);
 }
 
 const initSeqVersions201 = new Map();
@@ -224,6 +463,77 @@ async function callClient201(identity, method, params) {
   return result;
 }
 
+// ── Réconciliation des transactions actives via GetTransactionStatus ──
+// Après (re)connexion, une transaction « Active » en base peut ne plus exister côté borne
+// (coupure de courant, TransactionEvent Ended jamais reçu). On interroge la borne et on ne clôture
+// que si elle confirme explicitement : transaction terminée ET aucun message en attente.
+const TX_RECONCILE_DELAY_MS = 30000;
+const TX_RECONCILE_RETRY_MS = 60000;
+
+async function reconcileActiveTransactions(identity, isCancelled = () => false, attempt = 0) {
+  const cp = db.getChargepointByIdentity(identity);
+  if (!cp || !cp.connected) return;
+
+  const activeTxs = db.getTransactions({ chargepoint_id: cp.id, status: 'Active' }) || [];
+  let hasQueuedMessages = false;
+
+  for (const tx of activeTxs) {
+    if (isCancelled()) return;
+
+    let status;
+    try {
+      status = await callClient201(identity, 'GetTransactionStatus', {
+        transactionId: tx.transaction_id,
+      });
+    } catch (e) {
+      if (isDisconnectionError(e)) return;
+      // Message optionnel : une borne qui ne le supporte pas ne le supportera pour aucune transaction
+      logger.info(
+        `[TxReconcile201] ${identity}: GetTransactionStatus non pris en charge (${e.message})`
+      );
+      return;
+    }
+
+    // La transaction a pu être clôturée par la borne pendant l'attente de la réponse
+    const current = db.getTransactionByTransactionId(cp.id, tx.transaction_id);
+    if (!current || current.status !== 'Active') continue;
+
+    if (status?.messagesInQueue) {
+      hasQueuedMessages = true; // TransactionEvent en attente d'envoi : laisser la borne les vider
+      continue;
+    }
+    if (status?.ongoingIndicator !== false) continue; // en cours, ou réponse non concluante
+
+    // Dernier état connu : meter_start + énergie cumulée par les MeterValues
+    const meterStop = lastKnownMeterStop(current);
+    db.stopTransaction(
+      cp.id,
+      current.transaction_id,
+      meterStop,
+      new Date().toISOString(),
+      'Other',
+      'server'
+    );
+    broadcast(
+      'transaction_stop',
+      { identity, transactionId: current.transaction_id, meterStop, reason: 'Other' },
+      cp.site_id ?? null
+    );
+    logger.warn(
+      `[TxReconcile201] ${identity}: tx ${current.transaction_id} terminée côté borne ` +
+        `(GetTransactionStatus) mais jamais clôturée en base — fermée`
+    );
+  }
+
+  if (hasQueuedMessages && attempt < 1) {
+    const timer = setTimeout(
+      () => reconcileActiveTransactions(identity, isCancelled, attempt + 1).catch(() => {}),
+      TX_RECONCILE_RETRY_MS
+    );
+    timer.unref();
+  }
+}
+
 // ── Handlers entrants (borne → CSMS) OCPP 2.0.1 ──
 function register201Handlers(client, loggedHandle) {
   const identity = client.identity;
@@ -238,7 +548,7 @@ function register201Handlers(client, loggedHandle) {
     const cs = params.chargingStation || {};
     const modem = cs.modem || {};
 
-    db.upsertChargepoint(identity, {
+    db.updateChargepointByIdentity(identity, {
       vendor: sanitizeText(cs.vendorName, 25),
       model: sanitizeText(cs.model, 20),
       serial_number: sanitizeText(cs.serialNumber, 25),
@@ -266,7 +576,7 @@ function register201Handlers(client, loggedHandle) {
         // Step 1/4 — ClearCache
         if (isSuperseded()) return;
         try {
-          logger.debug(`[InitSeq201] ${identity} step 1/4 — ClearCache`);
+          logger.debug(`[InitSeq201] ${identity} step 1/5 — ClearCache`);
           await callClient201(identity, 'ClearCache', {});
         } catch (e) {
           logger.warn(`[InitSeq201] ${identity} ClearCache: ${e.message}`);
@@ -276,17 +586,27 @@ function register201Handlers(client, loggedHandle) {
           }
         }
 
-        // Step 2/4 — ClearChargingProfile (si aucun profil géré)
+        // Step 2/5 — ClearChargingProfile, ou renvoi des profils gérés
         if (isSuperseded()) return;
         try {
           const existingProfiles = db.getChargingProfiles(cpSnap.id);
           if (existingProfiles.length === 0) {
-            logger.debug(`[InitSeq201] ${identity} step 2/4 — ClearChargingProfile`);
+            logger.debug(`[InitSeq201] ${identity} step 2/5 — ClearChargingProfile`);
             await callClient201(identity, 'ClearChargingProfile', {});
           } else {
-            logger.debug(
-              `[InitSeq201] ${identity} step 2/4 — skipped (${existingProfiles.length} profil(s) géré(s))`
+            // Borne neuve ou réinitialisée : elle n'a pas les profils gérés, on les lui renvoie.
+            // Aux reconnexions ordinaires, la borne les conserve (pas de séquence d'initialisation)
+            const pushed = await pushChargingProfiles(
+              '2.0.1',
+              existingProfiles,
+              (method, params) => callClient201(identity, method, params),
+              (p, status) => db.updateChargingProfileStatus(p.id, status)
             );
+            logger.info(
+              `[InitSeq201] ${identity} step 2/5 — ${pushed.sent} profil(s) géré(s) renvoyé(s) ` +
+                `(${pushed.accepted} accepté(s), ${pushed.rejected} refusé(s), ${pushed.errors} erreur(s))`
+            );
+            if (pushed.lastError) throw pushed.lastError;
           }
         } catch (e) {
           logger.warn(`[InitSeq201] ${identity} ClearChargingProfile: ${e.message}`);
@@ -302,12 +622,22 @@ function register201Handlers(client, loggedHandle) {
         const notifyReportDone = new Promise((resolve) => {
           pendingNotifyReportWaiters.set(`${identity}_${baseReportRequestId}`, resolve);
         });
+        let baseReportAccepted = false;
+        const reported = new Map();
+        reportedVariables.set(identity, reported);
         try {
           logger.debug(`[InitSeq201] ${identity} step 3/5 — GetBaseReport`);
-          await callClient201(identity, 'GetBaseReport', {
+          const baseReport = await callClient201(identity, 'GetBaseReport', {
             requestId: baseReportRequestId,
             reportBase: 'FullInventory',
           });
+          // Rejected / NotSupported / EmptyResultSet : aucun NotifyReport ne suivra
+          baseReportAccepted = baseReport?.status === 'Accepted';
+          if (!baseReportAccepted) {
+            logger.warn(
+              `[InitSeq201] ${identity} GetBaseReport ${baseReport?.status} — pas d'attente de NotifyReport`
+            );
+          }
         } catch (e) {
           logger.warn(`[InitSeq201] ${identity} GetBaseReport: ${e.message}`);
           if (isDisconnectionError(e)) {
@@ -315,7 +645,7 @@ function register201Handlers(client, loggedHandle) {
             lastFailedStep = 'GetBaseReport';
           }
         }
-        if (!disconnectedDuringInit && !isSuperseded()) {
+        if (baseReportAccepted && !disconnectedDuringInit && !isSuperseded()) {
           let timeoutId;
           try {
             logger.debug(`[InitSeq201] ${identity} en attente des NotifyReport…`);
@@ -326,6 +656,7 @@ function register201Handlers(client, loggedHandle) {
                   () => reject(new Error('NotifyReport timeout (30s)')),
                   30000
                 );
+                timeoutId.unref();
               }),
             ]);
           } catch (e) {
@@ -335,26 +666,55 @@ function register201Handlers(client, loggedHandle) {
           }
         }
         pendingNotifyReportWaiters.delete(`${identity}_${baseReportRequestId}`);
+        // Relevé terminé (ou abandonné) : les NotifyReport suivants ne concernent plus l'init
+        if (reportedVariables.get(identity) === reported) reportedVariables.delete(identity);
 
         // Step 4/4 — SetVariables (application des variables initiales)
         if (isSuperseded()) return;
         const vars = db.getEnabledInitialChargepointVariables();
+        // Résultats à notifier (init_config_result), comme en 1.6 : redémarrage requis, refus,
+        // variable inconnue ou attribut non supporté par la borne
         const rebootVars = [];
+        const rejectedVars = [];
+        const notSupportedVars = [];
+        const classifyResult = (v, status) => {
+          const key = `${v.component}.${v.variable}`;
+          if (status === 'Accepted') return;
+          if (status === 'RebootRequired') rebootVars.push(key);
+          else if (status === 'Rejected') rejectedVars.push(key);
+          else notSupportedVars.push(key);
+        };
         for (const v of vars) {
           if (isSuperseded()) break;
+          // Variable verrouillée (override) : la valeur globale ne l'écrase pas (l'étape 5/5
+          // l'appliquera) — même règle que pour OCPP 1.6
+          const current = db.getChargepointVariableByKey(
+            cpSnap.id,
+            v.component,
+            v.variable,
+            v.attribute || 'Actual',
+            v.instance || ''
+          );
+          if (current?.is_override) continue;
+          // La borne a déjà la bonne valeur : rien à envoyer (même règle que pour OCPP 1.6).
+          // Comparaison au relevé de l'étape 3, pas à la base : celle-ci peut être périmée
+          // (matériel remplacé, remise à zéro usine) si le relevé a échoué → variable absente
+          // du relevé = renvoi
+          const reportedKey = reportedVariableKey(
+            v.component,
+            v.variable,
+            v.attribute,
+            v.instance,
+            0,
+            0
+          );
+          if (reported.has(reportedKey) && reported.get(reportedKey) === v.value) continue;
           try {
             logger.debug(
               `[InitSeq201] ${identity} step 4/5 — SetVariables ${v.component}.${v.variable}`
             );
             const result = await callClient201(identity, 'SetVariables', {
-              setVariableData: [
-                {
-                  component: { name: v.component },
-                  variable: { name: v.variable },
-                  attributeType: v.attribute || 'Actual',
-                  attributeValue: v.value,
-                },
-              ],
+              setVariableData: [buildSetVariableData(v)],
             });
             const setResult = result?.setVariableResult?.[0];
             if (
@@ -368,15 +728,16 @@ function register201Handlers(client, loggedHandle) {
                   v.component,
                   v.variable,
                   v.attribute || 'Actual',
-                  v.value
+                  v.value,
+                  0,
+                  v.instance || ''
                 );
-              if (setResult.attributeStatus === 'RebootRequired')
-                rebootVars.push(`${v.component}.${v.variable}`);
             } else {
               logger.warn(
                 `[InitSeq201] ${identity} SetVariables ${v.component}.${v.variable}: ${setResult?.attributeStatus}`
               );
             }
+            classifyResult(v, setResult?.attributeStatus);
           } catch (e) {
             logger.warn(
               `[InitSeq201] ${identity} SetVariables ${v.component}.${v.variable}: ${e.message}`
@@ -394,23 +755,32 @@ function register201Handlers(client, loggedHandle) {
           const overrideVars = db.getChargepointOverrideVariables(cp.id);
           for (const v of overrideVars) {
             if (isSuperseded()) break;
+            // La borne a déjà la valeur verrouillée : rien à renvoyer (variable absente du
+            // relevé = relevé échoué ou incomplet → renvoi)
+            const key = reportedVariableKey(
+              v.component,
+              v.variable,
+              v.attribute,
+              v.instance,
+              v.evse_id,
+              v.connector_id
+            );
+            if (reported.has(key) && reported.get(key) === v.value) continue;
             try {
               logger.debug(
                 `[InitSeq201] ${identity} step 5/5 — SetVariables override ${v.component}.${v.variable}`
               );
+              // Variable de la borne : instance, EVSE et connecteur repris de la ligne enregistrée
               const result = await callClient201(identity, 'SetVariables', {
-                setVariableData: [
-                  {
-                    component: { name: v.component },
-                    variable: { name: v.variable },
-                    attributeType: v.attribute || 'Actual',
-                    attributeValue: v.value,
-                  },
-                ],
+                setVariableData: [buildSetVariableData(v)],
               });
               const setResult = result?.setVariableResult?.[0];
-              if (setResult?.attributeStatus === 'RebootRequired')
-                rebootVars.push(`${v.component}.${v.variable}`);
+              if (setResult?.attributeStatus !== 'Accepted') {
+                logger.warn(
+                  `[InitSeq201] ${identity} Locked SetVariables ${v.component}.${v.variable}: ${setResult?.attributeStatus}`
+                );
+              }
+              classifyResult(v, setResult?.attributeStatus);
             } catch (e) {
               logger.warn(
                 `[InitSeq201] ${identity} SetVariables override ${v.component}.${v.variable}: ${e.message}`
@@ -433,13 +803,13 @@ function register201Handlers(client, loggedHandle) {
           return;
         }
 
-        if (rebootVars.length > 0) {
+        if (rebootVars.length > 0 || rejectedVars.length > 0 || notSupportedVars.length > 0) {
           notifications
             .emit('init_config_result', {
               identity,
               rebootKeys: rebootVars,
-              rejectedKeys: [],
-              notSupportedKeys: [],
+              rejectedKeys: rejectedVars,
+              notSupportedKeys: notSupportedVars,
             })
             .catch(() => {});
         }
@@ -452,7 +822,7 @@ function register201Handlers(client, loggedHandle) {
     );
 
     const hbConfig = db.getInitialChargepointVariableByKey('OCPPCommCtrlr', 'HeartbeatInterval');
-    const heartbeatInterval = hbConfig ? parseInt(hbConfig.value, 10) : 300;
+    const heartbeatInterval = parseHeartbeatInterval(hbConfig?.value);
     return {
       status: 'Accepted',
       interval: heartbeatInterval,
@@ -495,29 +865,39 @@ function register201Handlers(client, loggedHandle) {
 
       // 'Occupied' est un statut grossier — ne pas écraser le statut fin établi par TransactionEvent
       if (rawStatus === 'Occupied') {
-        const activeTx = db.getActiveTransactionByConnector(cp.id, connectorDbId);
+        const activeTx = db.getActiveTransactionByConnector(cp.id, connectorDbId, evseId);
         if (activeTx?.charging_state) {
           cnstatus = CHARGING_STATE_TO_CNSTATUS[activeTx.charging_state] || cnstatus;
         }
 
-        // Plug&Charge mode 2 : déclencher RequestStartTransaction automatiquement
-        if (cp.mode === 2 && evseId > 0 && !activeTx) {
+        // Plug&Charge mode 2 : déclencher RequestStartTransaction automatiquement, mais seulement
+        // sur un NOUVEAU branchement. En 2.0.1 « Occupied » couvre aussi le câble resté branché
+        // après la fin d'une session (équivalent du Finishing 1.6) : redémarrer là rendrait
+        // impossible l'arrêt d'une recharge (arrêt → Occupied → redémarrage).
+        if (
+          cp.mode === 2 &&
+          !startBlockReason(cp) &&
+          evseId > 0 &&
+          !activeTx &&
+          isNewPlugIn(previousStatus)
+        ) {
           const idTag = `MGR-${cp.site_id}`;
           if (!db.getIdTagByTag(idTag)) {
             db.createIdTag(idTag, null, cp.site_id, `Tag manager site ${cp.site_id} auto`, null, 0);
           }
-          const pendingKey = `${identity}_${connectorDbId}`;
-          pendingRemoteStarts.set(pendingKey, { source: 'remote', userId: null });
-          const pendingRemoteStartTimer = setTimeout(
-            () => pendingRemoteStarts.delete(pendingKey),
-            60000
+          // Démarrage mémorisé avec son badge et son remoteStartId (voir remoteStarts.js)
+          const remoteStartId = Math.floor(Math.random() * 2147483647);
+          const pendingKey = registerPendingRemoteStart(
+            pendingRemoteStarts,
+            identity,
+            connectorDbId,
+            { source: 'remote', userId: null, idTag, remoteStartId }
           );
-          pendingRemoteStartTimer.unref();
 
           callClient201(identity, 'RequestStartTransaction', {
-            remoteStartId: Math.floor(Math.random() * 2147483647),
+            remoteStartId,
             evseId,
-            idToken: { idToken: idTag, type: 'ISO14443' },
+            idToken: { idToken: idTag, type: 'Central' }, // badge généré par le CSMS
           })
             .then((result) => {
               logger.info(
@@ -547,12 +927,20 @@ function register201Handlers(client, loggedHandle) {
       );
       db.upsertEvse(cp.id, evseId, cnstatus);
 
+      if (cp.cpstatus === 'Unavailable' || cp.cpstatus === 'Planned' || cp.cpstatus === null) {
+        const allConnectors = db.getConnectorsByChargepoint(cp.id);
+        const derivedStatus = allConnectors.some((c) => c.cnstatus !== 'Unavailable')
+          ? 'Available'
+          : 'Unavailable';
+        db.updateChargepointStatus(identity, derivedStatus, true);
+      }
+
       // Gestion des réservations
       if (cnstatus === 'Reserved') {
         db.activateReservationByEvse(cp.id, evseId);
         broadcast('reservation_updated', { chargepoint_id: cp.id }, cp.site_id ?? null);
       } else if (cnstatus === 'Charging') {
-        const activeTx = db.getActiveTransactionByConnector(cp.id, connectorDbId);
+        const activeTx = db.getActiveTransactionByConnector(cp.id, connectorDbId, evseId);
         if (activeTx) {
           const changed = db.startUsingReservationByEvseAndIdTag(cp.id, evseId, activeTx.id_tag);
           if (changed > 0)
@@ -567,13 +955,19 @@ function register201Handlers(client, loggedHandle) {
       // Transaction orpheline : borne redevenue Available sans TransactionEvent Ended
       const activeTx = db
         .getTransactions({ chargepoint_id: cp.id, status: 'Active' })
-        .find((t) => t.connector_id === connectorDbId);
+        .find(
+          (t) => t.connector_id === connectorDbId && (t.evse_id == null || t.evse_id === evseId)
+        );
       if (activeTx && cnstatus === 'Available') {
+        // Clôture heuristique (closed_by = server) : un TransactionEvent(Ended) réel arrivant
+        // ensuite (ordre non garanti, file hors ligne) corrige la session
         db.stopTransaction(
+          cp.id,
           activeTx.transaction_id,
-          activeTx.meter_start || 0,
+          lastKnownMeterStop(activeTx),
           params.timestamp || new Date().toISOString(),
-          'EVDisconnected'
+          'EVDisconnected',
+          'server'
         );
         broadcast(
           'transaction_stop',
@@ -630,12 +1024,7 @@ function register201Handlers(client, loggedHandle) {
       }
       if (rawStatus === 'Faulted') {
         logger.warn(`[2.0.1] Connector error on ${identity} EVSE#${evseId}: status=Faulted`);
-        db.insertErrorEvent(cp.id, 'status_error', {
-          ocpp_version: '2.0.1',
-          evse_id: evseId,
-          status: cnstatus,
-          error_code: 'Faulted',
-        });
+        recordFaultedStatus(identity, cp, evseId, connectorDbId);
         broadcast('error_event', { chargepoint_id: cp.id }, cp.site_id ?? null);
       }
     }
@@ -647,9 +1036,17 @@ function register201Handlers(client, loggedHandle) {
     const idTokenObj = params.idToken || {};
     const idTag = idTokenObj.idToken || '';
     const idTokenType = idTokenObj.type || null;
-    const AUTO_TAG_PREFIXES = ['WEB-', 'ADMIN', 'MGR-'];
 
-    if (AUTO_TAG_PREFIXES.some((p) => idTag.startsWith(p))) {
+    if (isGeneratedTag(idTag)) {
+      // Borne avec AuthorizeRemoteStart=true : elle fait autoriser le badge d'un démarrage à
+      // distance avant de démarrer. Un badge généré (ADMIN / MGR-x / WEB-x) n'est accepté que
+      // si un démarrage à distance avec CE badge est en attente sur CETTE borne.
+      if (findPendingRemoteStart(pendingRemoteStarts, identity, { idTag })) {
+        logger.info(
+          `[2.0.1] Authorize ${identity}: generated badge accepted (pending remote start)`
+        );
+        return { idTokenInfo: { status: 'Accepted' } };
+      }
       if (chargepointId) {
         db.addIdTagEvent(chargepointId, null, idTag, 'Blocked', 'auto_tag_rfid', 'authorize');
       }
@@ -660,7 +1057,7 @@ function register201Handlers(client, loggedHandle) {
     const siteId = cp?.site_id ?? null;
     const authResult = db.authorizeIdTag(idTag, siteId, idTokenType);
 
-    if (cp && cp.mode === 3) {
+    if (cp && cp.mode === 3 && !startBlockReason(cp)) {
       logger.info(`[2.0.1] Authorize ${identity}: Accepted (free mode)`);
       return { idTokenInfo: { status: 'Accepted' } };
     }
@@ -689,7 +1086,7 @@ function register201Handlers(client, loggedHandle) {
       );
       trackRepeatedAuthReject(idTag, identity, cp);
     }
-    return { idTokenInfo: { status: authResult.status } };
+    return { idTokenInfo: buildIdTokenInfo(authResult.status, authResult.tag) };
   });
 
   // ── TransactionEvent ──
@@ -712,23 +1109,87 @@ function register201Handlers(client, loggedHandle) {
     // ── Started ──
     if (eventType === 'Started') {
       logger.info(`[2.0.1] TransactionEvent Started from ${identity} EVSE#${evseId} txId=${txId}`);
+
       const idTag = idToken?.idToken || '';
-      const startSource = TRIGGER_TO_START_SOURCE[triggerReason] || 'rfid';
+      // Démarrage à distance : la spec corrèle le Started à la demande par
+      // transactionInfo.remoteStartId ; le triggerReason n'est pas toujours RemoteStart (ex.
+      // TxStartPoint=PowerPathClosed → ChargingStateChanged). Un démarrage à distance en attente
+      // avec ce badge sur cette borne compte aussi.
+      const remoteStartId = transactionInfo.remoteStartId ?? null;
+      const pending = findPendingRemoteStart(pendingRemoteStarts, identity, {
+        idTag,
+        remoteStartId,
+      });
+      const isRemoteStart = triggerReason === 'RemoteStart' || remoteStartId != null || !!pending;
+      const startSource = isRemoteStart
+        ? pending?.entry.source || 'remote'
+        : startSourceFor(triggerReason, idToken);
 
       let authStatus = 'Accepted';
       let authReason = null;
+      let authTag = null;
       if (cp && cp.mode === 1 && startSource === 'rfid') {
-        const AUTO_TAG_PREFIXES = ['WEB-', 'ADMIN', 'MGR-'];
-        if (AUTO_TAG_PREFIXES.some((p) => idTag.startsWith(p))) {
+        if (isGeneratedTag(idTag)) {
           authStatus = 'Blocked';
           authReason = 'auto_tag_rfid';
         } else {
           const authResult = db.authorizeIdTag(idTag, cp.site_id, idToken?.type || null);
           authStatus = authResult.status;
           authReason = authResult.reason;
+          authTag = authResult.tag;
         }
       }
+      // Borne sans site : démarrage refusé quel que soit le mode, y compris à distance. La
+      // session est enregistrée comme refusée (jamais facturée)
+      const blockReason = startBlockReason(cp);
+      if (blockReason) {
+        authStatus = 'Blocked';
+        authReason = blockReason;
+      }
+
+      // Retransmission : sans réponse dans le délai, la borne renvoie le même Started
+      // (MessageAttempts). La transaction existe déjà POUR CETTE BORNE (le transactionId 2.0.1
+      // n'est unique que par borne) : réponse idempotente, sans la clore comme « orpheline »
+      // ni la recréer. Une transaction refusée reste refusée.
+      const existing = cp && txId ? db.getTransactionByTransactionId(cp.id, txId) : null;
+      if (existing) {
+        logger.warn(
+          `[2.0.1] TransactionEvent Started: txId=${txId} already known on ${identity} (retransmission) — ignored`
+        );
+        if (existing.status === 'Rejected') {
+          return {
+            idTokenInfo: buildIdTokenInfo(
+              authStatus !== 'Accepted' ? authStatus : 'Invalid',
+              authTag
+            ),
+          };
+        }
+        return { idTokenInfo: buildIdTokenInfo('Accepted', null) };
+      }
+
       if (authStatus !== 'Accepted') {
+        // La borne a déjà démarré la transaction et continuera à envoyer Updated/Ended avec ce
+        // transactionId : on l'enregistre (statut Rejected, jamais facturée) pour que ces
+        // messages la retrouvent au lieu de toucher la transaction d'un autre EVSE
+        if (cp && txId) {
+          db.createTransaction(
+            cp.id,
+            connectorDbId,
+            idTag,
+            extractMeterEnergy(meterValue, 'first') ?? 0,
+            timestamp,
+            startSource,
+            {
+              transactionId: txId,
+              evse_id: evseId,
+              id_token_type: idToken?.type || 'ISO14443',
+              status: 'Rejected',
+            }
+          );
+          logger.warn(
+            `[2.0.1] TransactionEvent Started refused (${authStatus}) on ${identity} EVSE#${evseId}: transaction ${txId} recorded as Rejected`
+          );
+        }
         if (chargepointId) {
           db.addIdTagEvent(chargepointId, null, idTag, authStatus, authReason, 'authorize');
           broadcast(
@@ -745,16 +1206,37 @@ function register201Handlers(client, loggedHandle) {
           );
           trackRepeatedAuthReject(idTag, identity, cp);
         }
-        return { idTokenInfo: { status: authStatus } };
+        return { idTokenInfo: buildIdTokenInfo(authStatus, authTag) };
       }
 
       if (cp) {
-        // Fermer les transactions orphelines sur le même connecteur
+        const meterStart = extractMeterEnergy(meterValue, 'first') ?? 0;
+        if (pending) pendingRemoteStarts.delete(pending.key);
+
+        // Fermer les transactions orphelines sur le même connecteur DU MÊME EVSE (les
+        // connectorId sont numérotés par EVSE : le connecteur 1 de l'EVSE 2 n'est pas celui de l'EVSE 1)
         const orphans = db
           .getTransactions({ chargepoint_id: cp.id, status: 'Active' })
-          .filter((t) => t.connector_id === connectorDbId);
+          .filter(
+            (t) =>
+              t.connector_id === connectorDbId &&
+              (evseId == null || t.evse_id == null || t.evse_id === evseId)
+          );
         for (const orphan of orphans) {
-          db.stopTransaction(orphan.transaction_id, null, timestamp, 'Other');
+          // Le compteur au démarrage de la nouvelle session borne la précédente ; sinon dernier relevé connu
+          const orphanMeterStop =
+            meterStart > 0 && meterStart >= (orphan.meter_start ?? 0)
+              ? meterStart
+              : lastKnownMeterStop(orphan);
+          // Clôture heuristique : un Ended réel arrivant ensuite corrige la session
+          db.stopTransaction(
+            cp.id,
+            orphan.transaction_id,
+            orphanMeterStop,
+            timestamp,
+            'Other',
+            'server'
+          );
           broadcast(
             'transaction_stop',
             { identity, transactionId: orphan.transaction_id, reason: 'Other' },
@@ -765,7 +1247,6 @@ function register201Handlers(client, loggedHandle) {
           );
         }
 
-        const meterStart = extractMeterEnergy(meterValue) ?? 0;
         const tx = db.createTransaction(
           cp.id,
           connectorDbId,
@@ -858,15 +1339,18 @@ function register201Handlers(client, loggedHandle) {
         }
       }
 
-      return { idTokenInfo: { status: 'Accepted' } };
+      return { idTokenInfo: buildIdTokenInfo('Accepted', authTag) };
     }
 
     // ── Updated ──
     if (eventType === 'Updated') {
       if (!cp || !txId) return {};
-      let tx = db.getTransactionByTransactionId(txId);
+      let tx = db.getTransactionByTransactionId(cp.id, txId);
       if (!tx) {
-        const activeTx = db.getActiveTransactionByConnector(cp.id, connectorDbId);
+        // Repli (ex. base restaurée) seulement si l'EVSE est connu : `evse` est facultatif après
+        // le premier événement, et sans lui le connecteur 1 désignerait n'importe quel EVSE
+        const activeTx =
+          evseId != null ? db.getActiveTransactionByConnector(cp.id, connectorDbId, evseId) : null;
         if (activeTx) {
           logger.warn(
             `[2.0.1] MeterValues txId inconnu ${txId} depuis ${identity}, redirigé vers tx active ${activeTx.transaction_id}`
@@ -878,20 +1362,52 @@ function register201Handlers(client, loggedHandle) {
           return {};
         }
       }
-      if (tx.status !== 'Active') {
+      // Session close par une heuristique du serveur : des Updated mis en file pendant une
+      // coupure peuvent encore arriver avant l'Ended réel. Leurs relevés sont gardés pour le
+      // graphe (et la répartition du coût par tranche quand l'Ended corrigera la session).
+      const isActive = tx.status === 'Active';
+      // `evse` est facultatif après le premier événement : sans lui, le connecteur est celui de
+      // la transaction (et non le connecteur 1 par défaut)
+      const txConnectorId = evse.connectorId ?? tx.connector_id ?? connectorDbId;
+      const serverClosed = tx.status === 'Completed' && tx.closed_by === 'server';
+      if (!isActive && !serverClosed) {
         logger.warn(
           `[2.0.1] TransactionEvent Updated pour transaction clôturée ${txId} depuis ${identity} — ignorés`
         );
         return {};
       }
 
-      const chargingState = transactionInfo.chargingState || null;
+      // Badge présenté en cours de transaction : contrôle + rattachement, réponse idTokenInfo.
+      // Démarrage à distance « câble branché d'abord » (F02) : Updated(RemoteStart,
+      // remoteStartId) avec le badge de la demande → accepté sans contrôle.
+      let idTokenInfo = null;
+      if (isActive && idToken?.idToken) {
+        const remoteStartId = transactionInfo.remoteStartId ?? null;
+        const pending = findPendingRemoteStart(pendingRemoteStarts, identity, {
+          idTag: idToken.idToken,
+          remoteStartId,
+        });
+        const isRemoteStart = triggerReason === 'RemoteStart' || remoteStartId != null || !!pending;
+        if (pending) pendingRemoteStarts.delete(pending.key);
+        idTokenInfo = evaluateIdTokenOnUpdate({
+          cp,
+          tx,
+          txId,
+          idToken,
+          identity,
+          chargepointId,
+          isRemoteStart,
+          remoteSource: pending?.entry.source || null,
+        });
+      }
+
+      const chargingState = isActive ? transactionInfo.chargingState || null : null;
       if (chargingState) {
-        db.updateTransactionChargingState(txId, chargingState);
+        db.updateTransactionChargingState(cp.id, txId, chargingState);
         const effectiveEvseId = evseId ?? tx.evse_id ?? null;
         if (effectiveEvseId !== null) {
           const newCnStatus = CHARGING_STATE_TO_CNSTATUS[chargingState] || 'Preparing';
-          db.updateConnectorCnstatus(cp.id, connectorDbId, effectiveEvseId, newCnStatus);
+          db.updateConnectorCnstatus(cp.id, txConnectorId, effectiveEvseId, newCnStatus);
           db.upsertEvse(cp.id, effectiveEvseId, newCnStatus);
           const updatedCp2 = db.getChargepointByIdentity(identity);
           const connectors2 = db.getConnectorsByChargepoint(cp.id);
@@ -924,17 +1440,22 @@ function register201Handlers(client, loggedHandle) {
           freqValue,
         } = parsed;
 
-        if (powerW !== null) lastPowerW = powerW;
-        if (energyWh !== null) {
-          lastEnergyWh = energyWh;
-          db.updateEvseMeterValue(cp.id, evseId, energyWh);
-        }
+        if (isActive) {
+          if (powerW !== null) lastPowerW = powerW;
+          if (energyWh !== null) {
+            lastEnergyWh = energyWh;
+            // `evse` est optionnel après le premier événement : repli sur l'EVSE de la transaction
+            const meterEvseId = evseId ?? tx.evse_id ?? null;
+            if (meterEvseId !== null) db.updateEvseMeterValue(cp.id, meterEvseId, energyWh);
+          }
 
-        db.updateTransactionPowerEnergy(
-          txId,
-          powerW !== null ? Math.round(powerW) : null,
-          energyWh !== null ? Math.round(energyWh) : null
-        );
+          db.updateTransactionPowerEnergy(
+            cp.id,
+            txId,
+            powerW !== null ? Math.round(powerW) : null,
+            energyWh !== null ? Math.round(energyWh) : null
+          );
+        }
 
         const ts = mv.timestamp || timestamp;
         if (ts) {
@@ -970,8 +1491,15 @@ function register201Handlers(client, loggedHandle) {
           if (voltageL1 !== null || voltageL2 !== null || voltageL3 !== null)
             tvData.tensionEntry = { x: unixTs, l1: voltageL1, l2: voltageL2, l3: voltageL3 };
           if (freqValue !== null) tvData.freqEntry = { x: unixTs, y: freqValue };
-          if (Object.keys(tvData).length > 0) db.upsertTransactionValues(txId, tvData);
+          if (Object.keys(tvData).length > 0) db.upsertTransactionValues(cp.id, txId, tvData);
         }
+      }
+
+      if (!isActive) {
+        logger.info(
+          `[2.0.1] TransactionEvent Updated for transaction ${txId} closed by the server on ${identity} — meter values kept for the chart`
+        );
+        return {};
       }
 
       if (lastEnergyWh !== null) {
@@ -987,7 +1515,7 @@ function register201Handlers(client, loggedHandle) {
         'transaction_updated',
         {
           identity,
-          connectorId: connectorDbId,
+          connectorId: txConnectorId,
           transactionId: txId,
           power: lastPowerW !== null ? Math.round(lastPowerW) : null,
           energy: lastEnergyWh !== null ? Math.round(lastEnergyWh) : null,
@@ -999,24 +1527,25 @@ function register201Handlers(client, loggedHandle) {
       if (meterValue.length > 0) {
         broadcast(
           'meter_values',
-          { identity, connectorId: connectorDbId, meterValue },
+          { identity, connectorId: txConnectorId, meterValue },
           cp.site_id ?? null
         );
       }
-      return {};
+      return idTokenInfo ? { idTokenInfo } : {};
     }
 
     // ── Ended ──
     if (eventType === 'Ended') {
       logger.info(`[2.0.1] TransactionEvent Ended from ${identity} txId=${txId}`);
-      if (!txId) return {};
+      if (!txId || !cp) return {};
 
-      let meterStop = extractMeterEnergy(meterValue);
-      const stopReason = TRIGGER_TO_STOP_REASON[triggerReason] || triggerReason || 'Local';
+      // Un Ended porte souvent plusieurs relevés (Transaction.Begin … Transaction.End) :
+      // le compteur d'arrêt est le dernier / Transaction.End, pas le premier
+      let meterStop = extractMeterEnergy(meterValue, 'last');
+      const stopReason = resolveStopReason201(transactionInfo, triggerReason);
 
       // Corriger meterStop si la borne envoie une valeur <= meter_start alors que de l'énergie a été consommée
-      const preTx = db.getTransactionByTransactionId(txId);
-      const txWasActive = preTx?.status === 'Active';
+      const preTx = db.getTransactionByTransactionId(cp.id, txId);
       if (
         preTx &&
         preTx.status === 'Active' &&
@@ -1031,43 +1560,99 @@ function register201Handlers(client, loggedHandle) {
         meterStop = corrected;
       }
 
-      db.stopTransaction(txId, meterStop, timestamp, stopReason);
+      // Transaction refusée au Started : on garde l'énergie délivrée, sans facturation ni
+      // notification
+      if (preTx?.status === 'Rejected') {
+        db.stopRejectedTransaction(cp.id, txId, meterStop, timestamp, stopReason);
+        logger.info(
+          `[2.0.1] TransactionEvent Ended for rejected transaction ${txId} on ${identity}`
+        );
+        return {};
+      }
 
-      let stoppedTx = db.getTransactionByTransactionId(txId);
-      // Fallback : si le transactionId est inconnu, chercher une tx active sur ce chargeur
-      if (!stoppedTx && cp) {
+      // Déjà close : retransmission (rien à faire) ou clôture heuristique du serveur que l'Ended
+      // réel corrige (compteur, heure, raison, coût) — sans nouvelle notification
+      if (preTx?.status === 'Completed') {
+        const corrected =
+          preTx.closed_by === 'server'
+            ? db.correctServerClosedTransaction(cp.id, txId, meterStop, timestamp, stopReason)
+            : null;
+        if (corrected) {
+          logger.warn(
+            `[2.0.1] TransactionEvent Ended ${txId} on ${identity}: transaction closed by the server ` +
+              `corrected with the real stop (meter ${preTx.meter_stop} → ${corrected.meter_stop})`
+          );
+          if (corrected.meter_stop != null && corrected.evse_id != null) {
+            db.updateEvseMeterValue(cp.id, corrected.evse_id, corrected.meter_stop);
+          }
+          broadcast(
+            'transaction_stop',
+            {
+              identity,
+              transactionId: corrected.transaction_id,
+              meterStop: corrected.meter_stop,
+              reason: corrected.stop_reason,
+            },
+            cp.site_id ?? null
+          );
+        } else {
+          logger.info(
+            `[2.0.1] TransactionEvent Ended ${txId} on ${identity}: transaction already closed — ignored`
+          );
+        }
+        return {};
+      }
+
+      let stoppedTx = null;
+      let closed = false;
+      if (preTx) {
+        ({ tx: stoppedTx, closed } = db.stopTransaction(
+          cp.id,
+          txId,
+          meterStop,
+          timestamp,
+          stopReason
+        ));
+      } else if (evseId != null) {
+        // Fallback : transactionId inconnu (ex. base restaurée) → on ne ferme une transaction
+        // active que sans ambiguïté : une seule candidate SUR LE MÊME EVSE. Sans `evse` (facultatif
+        // après le premier événement), aucun repli : on couperait la recharge d'un autre EVSE.
         const activeTxs = db.getTransactions({ chargepoint_id: cp.id, status: 'Active' });
-        if (activeTxs.length >= 1) {
-          const activeTx = activeTxs.sort(
-            (a, b) => new Date(b.start_time) - new Date(a.start_time)
-          )[0];
-          db.stopTransaction(activeTx.transaction_id, meterStop, timestamp, stopReason || 'Other');
-          stoppedTx = db.getTransactionByTransactionId(activeTx.transaction_id);
+        const activeTx = pickRecoveryCandidate(activeTxs, { evseId });
+        if (activeTx) {
+          ({ tx: stoppedTx, closed } = db.stopTransaction(
+            cp.id,
+            activeTx.transaction_id,
+            meterStop,
+            timestamp,
+            stopReason || 'Other'
+          ));
           logger.warn(
             `[2.0.1] [Recovery] TransactionEvent Ended txId inconnu ${txId} sur ${identity}, ` +
-              `${activeTxs.length > 1 ? `${activeTxs.length} tx actives — ` : ''}tx ${activeTx.transaction_id} fermée`
+              `tx ${activeTx.transaction_id} fermée (seule transaction active compatible)`
           );
         } else {
           logger.warn(
-            `[2.0.1] [Recovery] TransactionEvent Ended txId inconnu ${txId} sur ${identity}, aucune tx active`
+            `[2.0.1] [Recovery] TransactionEvent Ended txId inconnu ${txId} sur ${identity} ignoré ` +
+              `(${activeTxs.length} tx active(s), pas de repli sans ambiguïté)`
           );
         }
       }
 
-      if (!stoppedTx) {
+      // Notifications et diffusion uniquement si une transaction active vient réellement d'être
+      // close (un Ended retransmis ne renotifie pas)
+      if (!stoppedTx || !closed) {
         logger.warn(
-          `[2.0.1] TransactionEvent Ended txId=${txId} sur ${identity} ignoré : aucune transaction trouvée (idToken probablement invalide)`
+          `[2.0.1] TransactionEvent Ended txId=${txId} sur ${identity} ignoré : aucune transaction active trouvée`
         );
         return {};
       }
       const resolvedTransactionId = stoppedTx.transaction_id;
-      if (txWasActive || !preTx) {
-        broadcast(
-          'transaction_stop',
-          { identity, transactionId: resolvedTransactionId, meterStop, reason: stopReason },
-          cp?.site_id ?? null
-        );
-      }
+      broadcast(
+        'transaction_stop',
+        { identity, transactionId: resolvedTransactionId, meterStop, reason: stopReason },
+        cp.site_id ?? null
+      );
       if (stoppedTx && stoppedTx.evse_id != null) {
         db.updateConnectorCnstatus(
           stoppedTx.chargepoint_id,
@@ -1215,7 +1800,13 @@ function register201Handlers(client, loggedHandle) {
         const attribute = attrProp.type || 'Actual';
         const value = attrProp.value ?? null;
         const readonly = attrProp.mutability === 'ReadOnly' ? 1 : 0;
-        db.upsertChargepointVariable(
+        reportedVariables
+          .get(identity)
+          ?.set(
+            reportedVariableKey(component, variable, attribute, instance, evseId, connectorId),
+            value
+          );
+        db.upsertReportedChargepointVariable(
           cp.id,
           component,
           variable,
@@ -1261,15 +1852,18 @@ function register201Handlers(client, loggedHandle) {
   });
 
   // ── DataTransfer ──
+  // Aucune extension constructeur n'est implémentée côté CSMS : spec 2.0.1 (P01/P02)
+  // → UnknownVendorId quand le vendorId n'est pas reconnu
   loggedHandle('DataTransfer', (_params) => {
-    return { status: 'Accepted' };
+    return { status: 'UnknownVendorId' };
   });
 
   // ── FirmwareStatusNotification ──
   loggedHandle('FirmwareStatusNotification', (params) => {
     const cp = db.getChargepointByIdentity(identity);
     broadcast('firmware_status', { identity, status: params.status }, cp?.site_id ?? null);
-    if (['Installed', 'InstallationFailed', 'DownloadFailed'].includes(params.status)) {
+    // 2.0.1 ajoute InstallVerificationFailed et InvalidSignature (firmware signé) aux échecs
+    if (FIRMWARE_NOTIFY_STATUSES.has(params.status)) {
       notifications
         .emit('firmware_status', {
           identity,
@@ -1283,10 +1877,27 @@ function register201Handlers(client, loggedHandle) {
   });
 
   // ── LogStatusNotification (équivalent 2.0.1 de DiagnosticsStatusNotification) ──
+  // UploadLogStatusEnumType 2.0.1 : l'échec s'appelle UploadFailure (et non UploadFailed comme en
+  // 1.6) ; BadMessage, NotSupportedOperation et PermissionDenied sont aussi des échecs définitifs.
+  // L'interface garde le vocabulaire 1.6 (Uploaded / UploadFailed) ; la notification porte le
+  // statut reçu, comme en 1.6.
   loggedHandle('LogStatusNotification', (params) => {
-    if (params.status === 'Uploaded' || params.status === 'UploadFailed') {
+    const uiStatus = LOG_UPLOAD_UI_STATUS[params.status];
+    if (uiStatus) {
       const cp = db.getChargepointByIdentity(identity);
-      broadcast('diagnostics_upload', { identity, status: params.status }, cp?.site_id ?? null);
+      broadcast(
+        'diagnostics_upload',
+        { identity, status: uiStatus, rawStatus: params.status },
+        cp?.site_id ?? null
+      );
+      notifications
+        .emit('diagnostics_upload', {
+          identity,
+          status: params.status,
+          cp_name: cp?.cpname ?? null,
+          site_name: cp?.site_name ?? null,
+        })
+        .catch(() => {});
     }
     return {};
   });
@@ -1314,6 +1925,21 @@ function register201Handlers(client, loggedHandle) {
     if (cp) {
       const ALERT_TRIGGERS = new Set(['Alerting', 'Critical']);
       for (const ev of params.eventData ?? []) {
+        // Défaut de connecteur (quel que soit le trigger, souvent Delta) : fusionné avec le
+        // StatusNotification Faulted en une entrée « Erreur connecteur » ; levée = rien en base
+        if (isProblemEvent(ev)) {
+          const active = String(ev.actualValue).toLowerCase() === 'true' && ev.cleared !== true;
+          if (active) {
+            logger.warn(
+              `[2.0.1] Connector problem on ${identity} EVSE#${ev.component.evse.id}: techCode=${ev.techCode ?? ''}`
+            );
+            recordProblemEvent(identity, cp, ev);
+            broadcast('error_event', { chargepoint_id: cp.id }, cp.site_id ?? null);
+          } else {
+            clearRecentFault(identity, ev.component.evse.id);
+          }
+          continue;
+        }
         if (!ALERT_TRIGGERS.has(ev.trigger)) continue;
         db.insertErrorEvent(cp.id, 'notify_event', {
           ocpp_version: '2.0.1',
@@ -1331,6 +1957,48 @@ function register201Handlers(client, loggedHandle) {
     }
     return {};
   });
+
+  // ── Messages non exploités par le CSMS : réponse conforme au schéma plutôt que CALLERROR ──
+  // Smart charging : informatifs (le CSMS ne pilote pas ces flux), acquittement simple
+  for (const action of ['NotifyChargingLimit', 'ClearedChargingLimit', 'ReportChargingProfiles']) {
+    loggedHandle(action, () => ({}));
+  }
+
+  // Notifications de rapports que le CSMS ne demande jamais (CustomerInformation, monitoring,
+  // affichages, PublishFirmware) : une borne qui les envoie reçoit l'acquittement du schéma
+  // plutôt qu'un CALLERROR NotImplemented
+  for (const action of [
+    'NotifyCustomerInformation',
+    'NotifyDisplayMessages',
+    'NotifyMonitoringReport',
+    'PublishFirmwareStatusNotification',
+  ]) {
+    loggedHandle(action, () => ({}));
+  }
+
+  // ISO 15118 / Plug&Charge et renouvellement de certificat par OCPP : non supportés
+  // (la CA est gérée à la main) → refus explicite
+  loggedHandle('NotifyEVChargingNeeds', () => ({ status: 'Rejected' }));
+  loggedHandle('NotifyEVChargingSchedule', () => ({ status: 'Rejected' }));
+  loggedHandle('SignCertificate', () => ({ status: 'Rejected' }));
+  loggedHandle('GetCertificateStatus', () => ({ status: 'Failed' }));
+  loggedHandle('Get15118EVCertificate', () => ({ status: 'Failed', exiResponse: '' }));
+
+  // Après connexion : vérifier auprès de la borne que les transactions « Active » existent encore
+  if (cpRecord) {
+    let reconcileCancelled = false;
+    const reconcileTimer = setTimeout(() => {
+      reconcileActiveTransactions(identity, () => reconcileCancelled).catch((e) =>
+        logger.warn(`[TxReconcile201] ${identity}: ${e.message}`)
+      );
+    }, TX_RECONCILE_DELAY_MS);
+    reconcileTimer.unref();
+
+    client.once('close', () => {
+      clearTimeout(reconcileTimer);
+      reconcileCancelled = true;
+    });
+  }
 
   // Après reconnexion sans BootNotification : demander à la borne de renvoyer son état
   if (cpRecord && cpRecord.initialized) {
@@ -1450,4 +2118,10 @@ function register201Handlers(client, loggedHandle) {
 registerHandlersFn('2.0.1', register201Handlers);
 registerCallClientImpl('2.0.1', callClient201);
 
-module.exports = { register201Handlers, callClient201 };
+// Tests uniquement : oublie les défauts en cours de fusion
+function _resetRecentFaults() {
+  for (const fault of recentFaults.values()) if (fault.timer) clearTimeout(fault.timer);
+  recentFaults.clear();
+}
+
+module.exports = { register201Handlers, callClient201, startSourceFor, _resetRecentFaults };

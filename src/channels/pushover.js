@@ -29,6 +29,7 @@ function getPushoverMeta(event, _data) {
     connector_available: { priority: 0 },
     connector_unavailable: { priority: 1 },
     connector_error: { priority: 1 },
+    connector_warning: { priority: 0 },
     site_transaction_started: { priority: 0 },
     site_transaction_stopped: { priority: 0 },
     transaction_started: { priority: 0 },

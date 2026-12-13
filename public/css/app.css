@@ -37,6 +37,7 @@
       --badge-yellow-bg: #fef3c7; --badge-yellow-text: #92400e;
       --badge-blue-bg: #dbeafe; --badge-blue-text: #1e40af;
       --badge-purple-bg: #ede9fe; --badge-purple-text: #5b21b6;
+      --badge-orange-bg: #ffedd5; --badge-orange-text: #9a3412;
       --warning-surface: #fffbeb;
       --info-surface: #eff6ff;
       --success-surface: #f0fdf4;
@@ -80,6 +81,7 @@
       --badge-yellow-bg: #4a3a20; --badge-yellow-text: #fde68a;
       --badge-blue-bg: #1e3550; --badge-blue-text: #bfdbfe;
       --badge-purple-bg: #2e1a4d; --badge-purple-text: #ddd6fe;
+      --badge-orange-bg: #4a2c18; --badge-orange-text: #fdba74;
       --warning-surface: #2d2510;
       --info-surface: #1a2a3b;
       --success-surface: #1a3a2a;
@@ -210,13 +212,14 @@
     .form-group { margin-bottom: 16px; }
     .form-group label { display: block; font-size: 13px; font-weight: 500; margin-bottom: 4px; color: var(--text-secondary); }
     .form-group + .text-muted { margin-top: -12px; }
-    input[type="text"], input[type="password"], input[type="number"], select, input[type="email"], input[type="date"] {
+    input[type="text"], input[type="password"], input[type="number"], select, input[type="email"], input[type="date"], textarea {
       width: 100%; padding: 8px 12px; border: 1px solid var(--input-border);
       border-radius: var(--radius); font-size: 14px; outline: none;
       transition: border 0.15s;
       background: var(--input-bg); color: var(--text-primary);
     }
-    input:focus, select:focus { border-color: var(--primary); box-shadow: 0 0 0 3px rgba(37,99,235,0.1); }
+    textarea { resize: vertical; font-family: inherit; }
+    input:focus, select:focus, textarea:focus { border-color: var(--primary); box-shadow: 0 0 0 3px rgba(37,99,235,0.1); }
 
     .btn {
       display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;
@@ -265,6 +268,8 @@
     }
     .card-header h3 { font-size: 16px; font-weight: 600; }
 
+    /* Titres de section de l'onglet Informations (Environnement, compteurs) */
+    .admin-section-title { font-size: 14px; font-weight: 600; margin: 24px 0 8px; }
     .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 16px; margin-bottom: 12px; }
     .stat-card {
       background: var(--bg-surface); border-radius: var(--radius); box-shadow: var(--shadow);
@@ -318,6 +323,12 @@
     .badge-yellow { background: var(--badge-yellow-bg); color: var(--badge-yellow-text); }
     .badge-blue { background: var(--badge-blue-bg); color: var(--badge-blue-text); }
     .badge-purple { background: var(--badge-purple-bg); color: var(--badge-purple-text); }
+    .badge-orange { background: var(--badge-orange-bg); color: var(--badge-orange-text); }
+    /* Encadrés de message (erreur, avertissement, succès) */
+    .alert { padding: 10px 14px; border-radius: 8px; margin: 8px 0; font-size: 14px; }
+    .alert-danger { background: var(--badge-red-bg); color: var(--badge-red-text); }
+    .alert-warning { background: var(--badge-orange-bg); color: var(--badge-orange-text); }
+    .alert-success { background: var(--badge-green-bg); color: var(--badge-green-text); }
     .badge-gray { background: var(--gray-200); color: var(--gray-700); }
     .badge-xs { font-size: 9px; padding: 1px 5px; }
 
@@ -333,6 +344,23 @@
       font-size: 13px; font-weight: 500; letter-spacing: 0.05em;
     }
     .mono-id { font-family: 'Consolas', 'Monaco', monospace; font-size: 13px; font-weight: 500; }
+
+    /* ── Comparaison OCPP (admin) ── */
+    .row-diff td { background: var(--warning-surface); }
+    .row-missing td { background: var(--info-surface); }
+    .compare-legend { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-secondary); }
+    .compare-legend-swatch { display: inline-block; width: 12px; height: 12px; border-radius: 3px; }
+    .compare-legend-diff { background: var(--warning-surface); border: 1px solid var(--warning); }
+    .compare-legend-missing { background: var(--info-surface); border: 1px solid var(--primary); }
+    .compare-cp-list {
+      display: flex; flex-direction: column; gap: 6px; margin: 8px 0 16px;
+      max-height: 220px; overflow-y: auto; padding: 4px 8px;
+      border: 1px solid var(--border-color); border-radius: var(--radius);
+    }
+    .compare-cp-item { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; }
+    .compare-cp-item.disabled { opacity: 0.4; cursor: not-allowed; }
+    .compare-overrides-list { margin: 0; padding-left: 20px; font-size: 13px; }
+    .compare-overrides-list li { margin-bottom: 6px; }
     .btn-icon {
       background: none; border: none; cursor: pointer;
       padding: 4px 8px; font-size: 16px;
@@ -363,12 +391,40 @@
     }
     .modal h3 { margin-bottom: 16px; }
     .modal-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 20px; flex-wrap: wrap; }
+    /* largeur fixe : un long texte d'aide passe à la ligne au lieu d'élargir la modale (fit-content) */
+    .modal-medium { width: min(560px, 80vw); }
+
+    /* ── Tarification (modale tarif d'un site) ── */
+    .tariff-modal { min-width: min(760px, 80vw); }
+    .tariff-global { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 4px; }
+    .tariff-periods-title { margin: 16px 0 4px; }
+    .tariff-period { border: 1px solid var(--border-color); border-radius: var(--radius); padding: 10px 12px; margin: 10px 0; }
+    .tariff-period-fields { display: grid; grid-template-columns: 2fr 1fr 1fr 1fr; gap: 8px; }
+    .tariff-period-fields .form-group { margin-bottom: 8px; }
+    .tariff-period-days { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+    .tariff-days-label { font-size: 13px; font-weight: 500; color: var(--text-secondary); }
+    .tariff-day { display: inline-flex; align-items: center; gap: 3px; font-size: 13px; cursor: pointer; }
+    .tariff-remove { margin-left: auto; }
+    .tariff-freeze-note { margin-top: 12px; font-size: 12px; }
+    /* page Tarification : période sélectionnée, avertissement, erreurs de saisie */
+    .tariff-grid-row { cursor: pointer; }
+    .tariff-grid-row.selected td { background: color-mix(in srgb, var(--primary) 14%, transparent); }
+    .tariff-settings-line { display: flex; flex-wrap: wrap; gap: 8px 24px; }
+    .tariff-selected-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+    .tariff-origin-warning { background: var(--warning-surface); border: 1px solid var(--warning); border-radius: var(--radius); padding: 10px 12px; margin-bottom: 12px; font-size: 13px; }
+    .tariff-field-error { color: var(--danger); font-size: 12px; min-height: 1em; margin: 4px 0; }
+    @media (max-width: 640px) {
+      .tariff-modal { min-width: 0; }
+      .tariff-period-fields { grid-template-columns: 1fr 1fr; }
+    }
 
     /* ── Confirm Dialog ── */
     .confirm-dialog { text-align: center; max-width: 400px; }
     .confirm-icon { font-size: 40px; margin-bottom: 12px; }
     .confirm-message { font-size: 15px; color: var(--text-primary); margin-bottom: 0; line-height: 1.5; white-space: pre-line; }
     .confirm-dialog .modal-actions { justify-content: center; margin-top: 24px; }
+    .confirm-dialog .confirm-extra { text-align: left; margin: 16px 0 0; }
+    .confirm-dialog .confirm-extra select { width: 100%; }
 
     /* ── Toast ── */
     .toast-container {
@@ -407,6 +463,10 @@
     [data-theme="dark"] .push-prompt-banner-danger { background: #2d1515; }
     .push-prompt-banner-warning { background: var(--warning-surface); border-color: var(--warning); }
     [data-theme="dark"] .push-prompt-banner-warning { background: #2d2510; }
+    /* Bandeau de la rétention automatique : compact, texte aéré, séparé de la ligne d'état */
+    .push-prompt-banner.retention-banner { padding: 8px 14px; margin-bottom: 12px; animation: none; }
+    .push-prompt-banner.retention-banner .push-prompt-text p { margin: 0; line-height: 1.6; }
+    .retention-status { margin-bottom: 6px; }
     @keyframes slideDown { from { transform: translateY(-10px); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
 
     .text-muted { color: var(--text-secondary); font-size: 13px; }
@@ -712,6 +772,8 @@
     .restart-overlay-box { background: var(--bg-surface); border-radius: 12px; padding: 32px 40px; text-align: center; min-width: 260px; }
     .restart-overlay-box .spinner { font-size: 2em; margin-bottom: 12px; animation: spin 1s linear infinite; display: inline-block; }
     @keyframes spin { to { transform: rotate(360deg); } }
+    .page-loading { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 80px 20px; color: var(--text-muted); }
+    .page-loading .spinner { font-size: 1.8em; animation: spin 1s linear infinite; display: inline-block; }
     /* ── Pagination ── */
     .pagination-bar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border-color); }
     .page-info { font-size: 13px; color: var(--text-secondary); }

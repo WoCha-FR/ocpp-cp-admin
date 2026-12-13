@@ -1,6 +1,7 @@
 const crypto = require('crypto');
 const http = require('http');
 const https = require('https');
+const net = require('net');
 const fs = require('fs');
 const express = require('express');
 const { marked } = require('marked');
@@ -15,18 +16,24 @@ const logger = require('./logger').scope('CPADM');
 const { getConfig, getConfigDir } = require('./config');
 const db = require('./database');
 const passport = require('./auth');
+const { attachProxyProtocol } = require('./proxyProtocol');
 const {
   createOCPPServerBase,
   setBroadcast,
+  setUiSessionCloser,
+  createTlsClientErrorHandler,
   startHeartbeatWatchdog,
   stopHeartbeatWatchdog,
   startReservationCleanupWatchdog,
   stopReservationCleanupWatchdog,
   getConnectedClients,
-  remoteStopTransaction,
   pendingChargepoints,
 } = require('./ocpp-common');
 
+const certAuthority = require('./certAuthority');
+const { startRetentionScheduler, stopRetentionScheduler } = require('./retention');
+const { buildServerChain } = require('./wssRootCa');
+const { checkSessionSecret } = require('./sessionSecretCheck');
 const routes = require('./routes');
 const notifications = require('./notifications');
 const { getMetricsText } = require('./metrics');
@@ -52,17 +59,23 @@ if (config.ocpp.v201?.enabled) require('./ocpp-server-201');
 // ── Initialiser la DB ──
 const sqliteDb = db.getDb();
 
-// ── RAZ au démarrage : nettoyer les états incohérents post-crash ──
+// ── RAZ au démarrage : états de connexion et statuts remis à zéro ──
+// Les transactions actives sont conservées : un redémarrage du serveur n'arrête pas les charges
+// (la borne continue hors ligne et renvoie son arrêt réel à la reconnexion ; la réconciliation
+// se fait sur StatusNotification / GetTransactionStatus).
 {
   const r = db.resetStateOnStartup();
-  if (r.chargepoints > 0 || r.transactions > 0 || r.connectors > 0) {
-    logger.warn(
-      `Startup cleanup: ${r.chargepoints} chargepoint(s) reset, ` +
-        `${r.transactions} orphan transaction(s) closed (Other), ` +
-        `${r.connectors} connector(s) reset`
+  if (r.chargepoints > 0 || r.connectors > 0) {
+    logger.info(
+      `Startup cleanup: ${r.chargepoints} chargepoint(s) reset, ${r.connectors} connector(s) reset`
     );
   } else {
     logger.debug('Startup cleanup: nothing to reset');
+  }
+  if (r.transactions > 0) {
+    logger.info(
+      `Startup: ${r.transactions} transaction(s) left active, waiting for the chargepoint to reconnect`
+    );
   }
 }
 
@@ -464,6 +477,22 @@ function buildWsSslOptions() {
       logOCPP.warn(`WSS: CA file not found (ignored): ${caPath}`);
     }
   }
+  if (config.ocpp.wss.rootCaFile) {
+    const rootCaPath = path.resolve(getConfigDir(), config.ocpp.wss.rootCaFile);
+    if (fs.existsSync(rootCaPath)) {
+      // Racine ajoutée à chaque chaîne seulement si elle n'y figure pas déjà et si elle ne
+      // correspond pas au certificat auto-signé de l'autre paire (RSA / ECDSA)
+      const certs = options.cert;
+      options.cert = certs.map((c, i) =>
+        buildServerChain(
+          c,
+          certs.filter((_, j) => j !== i)
+        )
+      );
+    } else {
+      logOCPP.warn(`WSS: root CA file not found (ignored): ${rootCaPath}`);
+    }
+  }
   return options;
 }
 
@@ -488,7 +517,8 @@ function reloadCerts() {
     if (err.code === 'EACCES') {
       logger.error(
         `Failed to hot-reload TLS certificates: permission denied on "${err.path}". ` +
-          `The app user cannot read the file. Fix with: chmod o+r "${err.path}". ` +
+          `The app user cannot read the file. Fix with: chmod o+r "${err.path}" ` +
+          `or add a post-renewal hook to your certificate manager to fix permissions. ` +
           `Server keeps running with existing certificates.`
       );
     } else {
@@ -538,14 +568,25 @@ if (wsSslEnabled) {
     const caPath = path.resolve(getConfigDir(), config.ocpp.wss.caFile);
     if (fs.existsSync(caPath)) watchedCertPaths.add(caPath);
   }
+  if (config.ocpp.wss.rootCaFile) {
+    const rootCaPath = path.resolve(getConfigDir(), config.ocpp.wss.rootCaFile);
+    if (fs.existsSync(rootCaPath)) watchedCertPaths.add(rootCaPath);
+  }
   logOCPP.debug(`WSS: RSA & ECDSA certificates loaded (strictClientCert=${ocppStrictClientCert})`);
+  const clientCaWarning = certAuthority.getClientCaConfigWarning();
+  if (clientCaWarning) logOCPP.warn(`WSS: ${clientCaWarning}`);
   if (ocppStrictClientCert) {
     logOCPP.info(
       'WSS strict client certificate validation enabled (OCPP Security Profile 3 strict)'
     );
-  } else {
+  } else if (config.ocpp.wss.caFile) {
     logOCPP.info(
       'WSS mixed mode enabled: Profile 2 (Basic Auth) and Profile 3 (client cert) accepted'
+    );
+  } else {
+    logOCPP.info(
+      'WSS mixed mode enabled: Profile 2 (Basic Auth) accepted; Profile 3 (client cert) ' +
+        'only verifiable with public CAs because ocpp.wss.caFile is empty'
     );
   }
 }
@@ -567,6 +608,10 @@ function attachUIWebSocket(server, label) {
         return;
       }
       const dbUser = db.getUserById(userId);
+      if (!dbUser || dbUser.disabled_at) {
+        ws.close(4401, 'Unauthorized');
+        return;
+      }
       const dbSites = db.getUserSites(userId);
       ws.userId = userId;
       ws.userRole = dbUser?.role ?? 'user';
@@ -595,6 +640,12 @@ function broadcastToUI(message, siteId = null) {
 
 // Connecter le broadcast OCPP → UI
 setBroadcast(broadcastToUI);
+// Compte désactivé ou supprimé : ses écrans ouverts cessent de recevoir les mises à jour
+setUiSessionCloser((userId) => {
+  for (const client of uiClients) {
+    if (client.userId === userId) client.close(4401, 'Unauthorized');
+  }
+});
 
 // ── Serveur OCPP sur port unique ──
 const ocppProtocols = [];
@@ -608,6 +659,9 @@ if (ocppProtocols.length === 0) {
 const ocppServer = createOCPPServerBase({ protocols: ocppProtocols });
 let ocppWssServer = null;
 let ocppHttpsServer = null;
+// ocpp.wss.proxyProtocol : le reverse proxy (Traefik en TCP passthrough) annonce l'adresse réelle
+// de la borne par un en-tête PROXY protocol, lu avant le TLS (voir proxyProtocol.js)
+let ocppProxyServer = null;
 
 async function start() {
   // Démarrer le serveur OCPP WS (toujours actif)
@@ -620,11 +674,19 @@ async function start() {
     ocppWssServer = createOCPPServerBase({ protocols: ocppProtocols, isWSS: true });
     ocppHttpsServer = https.createServer(wsSslOptions);
     ocppHttpsServer.on('upgrade', ocppWssServer.handleUpgrade);
+    ocppHttpsServer.on('tlsClientError', createTlsClientErrorHandler(logOCPP));
     await new Promise((resolve, reject) => {
-      ocppHttpsServer.once('error', reject);
-      ocppHttpsServer.listen(OCPP_WSS_PORT, OCPP_HOST, () => {
+      const listener =
+        config.ocpp.wss.proxyProtocol === true ? net.createServer() : ocppHttpsServer;
+      if (listener !== ocppHttpsServer) {
+        ocppProxyServer = listener;
+        attachProxyProtocol(ocppProxyServer, ocppHttpsServer, { log: logOCPP });
+      }
+      listener.once('error', reject);
+      listener.listen(OCPP_WSS_PORT, OCPP_HOST, () => {
         logOCPP.info(
-          `OCPP WSS server listening on wss://${OCPP_HOST}:${OCPP_WSS_PORT} [${ocppProtocols.join(', ') || 'none'}]`
+          `OCPP WSS server listening on wss://${OCPP_HOST}:${OCPP_WSS_PORT} [${ocppProtocols.join(', ') || 'none'}]` +
+            (ocppProxyServer ? ' (PROXY protocol required)' : '')
         );
         resolve();
       });
@@ -648,8 +710,17 @@ async function start() {
   // Démarrer le scheduler de nettoyage des réservations expirées non libérées
   startReservationCleanupWatchdog();
   logOCPP.info('Reservation cleanup watchdog started');
+  // Rétention automatique (passage quotidien ; inactive tant que l'admin ne l'a pas activée sur
+  // une instance mise à jour)
+  startRetentionScheduler();
+  // Secret de session absent, d'exemple (« change-me… ») ou trop court : avertissement dans les
+  // logs et dans la notification de démarrage envoyée aux admins (l'application démarre quand même)
+  const sessionSecretIssue = checkSessionSecret(config.webui.sessionSecret);
+  if (sessionSecretIssue) logWEBUI.warn(sessionSecretIssue.message);
   // Emission d'une notification de démarrage
-  notifications.emit('server_started', {});
+  notifications.emit('server_started', {
+    sessionSecretIssue: sessionSecretIssue ? sessionSecretIssue.code : null,
+  });
 }
 
 function flushAndExit(code) {
@@ -680,6 +751,7 @@ async function gracefulShutdown(signal) {
     // 0. Arrêter les watchdogs et la surveillance des certificats
     stopHeartbeatWatchdog();
     stopReservationCleanupWatchdog();
+    stopRetentionScheduler();
     for (const p of watchedCertPaths) fs.unwatchFile(p);
     if (certReloadTimer) clearTimeout(certReloadTimer);
     await notifications.emit('server_stopping', { signal });
@@ -687,37 +759,16 @@ async function gracefulShutdown(signal) {
     for (const client of uiClients) {
       client.close(1001, 'Server shutting down');
     }
-    // 1bis. RemoteStopTransaction pour les bornes connectées avec transactions actives
-    try {
-      const connectedCps = getConnectedClients();
-      const stopPromises = [];
-      for (const [identity] of connectedCps) {
-        const cp = db.getChargepointByIdentity(identity);
-        if (!cp) continue;
-        const activeTxs = db.getTransactions({ chargepoint_id: cp.id, status: 'Active' });
-        for (const tx of activeTxs) {
-          stopPromises.push(
-            Promise.race([
-              remoteStopTransaction(identity, tx.transaction_id).catch(() => {}),
-              new Promise((resolve) => setTimeout(resolve, 5000)),
-            ])
-          );
-        }
-      }
-      if (stopPromises.length > 0) {
-        await Promise.allSettled(stopPromises);
-        await new Promise((resolve) => setTimeout(resolve, 2000));
-        logger.info(
-          `Shutdown: RemoteStopTransaction envoyé pour ${stopPromises.length} transaction(s).`
-        );
-      }
-    } catch (err) {
-      logger.warn('Shutdown: RemoteStopTransaction échoué (non-bloquant):', err);
-    }
+    // Les charges en cours ne sont PAS arrêtées : seule la borne termine une transaction. Elle
+    // continue hors ligne pendant la coupure (mise à jour d'image, redémarrage) et renvoie ses
+    // messages de transaction à la reconnexion.
     // 2. Fermer le serveur OCPP WS
     await ocppServer.close();
     // 3. Fermer le serveur OCPP WSS (si actif)
     if (ocppWssServer) await ocppWssServer.close();
+    if (ocppProxyServer) {
+      await new Promise((resolve) => ocppProxyServer.close(resolve));
+    }
     if (ocppHttpsServer) {
       await new Promise((resolve) => ocppHttpsServer.close(resolve));
     }
@@ -726,17 +777,7 @@ async function gracefulShutdown(signal) {
     if (httpsServer) {
       await new Promise((resolve) => httpsServer.close(resolve));
     }
-    // 4bis. RAZ finale : statuts et connexions remis à NULL
-    try {
-      const r = db.resetStateOnStartup();
-      logger.info(
-        `Shutdown cleanup: ${r.chargepoints} chargepoint(s) reset, ` +
-          `${r.transactions} transaction(s) closed, ` +
-          `${r.connectors} connector(s) reset`
-      );
-    } catch (err) {
-      logger.warn('Shutdown cleanup failed (non-blocking):', err);
-    }
+    // (statuts et connexions remis à zéro au prochain démarrage : resetStateOnStartup)
     // 5. Fermer la base de données SQLite
     db.closeDb();
     // 6. Arrêt complet

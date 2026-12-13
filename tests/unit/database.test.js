@@ -383,6 +383,35 @@ describe('database — Charging Profiles CRUD', () => {
   });
 });
 
+// ── deleteChargepoint — tables sans ON DELETE CASCADE ──
+describe('database — deleteChargepoint avec evses et error_events', () => {
+  it('supprime la borne ainsi que ses evses et error_events (sans FOREIGN KEY constraint failed)', () => {
+    const rawDb = db.getDb();
+    const cpId = rawDb
+      .prepare("INSERT INTO chargepoints (identity, ocpp_version) VALUES ('CP-DEL-FK-TEST', '2.0.1')")
+      .run().lastInsertRowid;
+    const otherId = rawDb
+      .prepare("INSERT INTO chargepoints (identity, ocpp_version) VALUES ('CP-DEL-FK-OTHER', '1.6')")
+      .run().lastInsertRowid;
+    rawDb.prepare('INSERT INTO evses (chargepoint_id, evse_id) VALUES (?, 1)').run(cpId);
+    rawDb
+      .prepare("INSERT INTO error_events (chargepoint_id, event_type) VALUES (?, 'StatusNotification')")
+      .run(cpId);
+    rawDb
+      .prepare("INSERT INTO error_events (chargepoint_id, event_type) VALUES (?, 'StatusNotification')")
+      .run(otherId);
+
+    expect(() => db.deleteChargepoint(cpId)).not.toThrow();
+
+    expect(db.getChargepointById(cpId)).toBeUndefined();
+    expect(rawDb.prepare('SELECT COUNT(*) AS n FROM evses WHERE chargepoint_id = ?').get(cpId).n).toBe(0);
+    expect(rawDb.prepare('SELECT COUNT(*) AS n FROM error_events WHERE chargepoint_id = ?').get(cpId).n).toBe(0);
+    // Les événements des autres bornes sont conservés
+    expect(rawDb.prepare('SELECT COUNT(*) AS n FROM error_events WHERE chargepoint_id = ?').get(otherId).n).toBe(1);
+    db.deleteChargepoint(otherId);
+  });
+});
+
 // ── Reservations ──
 describe('database — Reservations CRUD', () => {
   let cpId, userId;
@@ -974,15 +1003,16 @@ describe('database — resetStateOnStartup', () => {
     expect(cp2.initialized).toBe(1);
   });
 
-  it('ferme les transactions Active avec stop_reason=Other', () => {
-    const tx = db.getTransactionByTransactionId(txId);
-    expect(tx.status).toBe('Completed');
-    expect(tx.stop_reason).toBe('Other');
-    expect(tx.stop_time).not.toBeNull();
+  it('ne clôt PAS les transactions actives (la borne charge peut-être encore)', () => {
+    const tx = db.getTransactionByTransactionId(cpId1, txId);
+    expect(tx.status).toBe('Active');
+    expect(tx.stop_time).toBeNull();
+    expect(tx.stop_reason).toBeNull();
+    expect(tx.closed_by).toBeNull();
     expect(tx.charging_state).toBeNull();
   });
 
-  it('calcule meter_stop = meter_start + energy si energy est renseigné', () => {
+  it('efface la puissance instantanée mais garde energy (dernier relevé connu)', () => {
     // start_time dans le passé lointain pour ne pas polluer les tests KPI (filtre 7/30 jours)
     const oldDate = new Date(Date.now() - 400 * 24 * 60 * 60 * 1000).toISOString();
     db.upsertChargepoint('CP-RST-ENERGY', { connected: 1, initialized: 1 });
@@ -990,23 +1020,24 @@ describe('database — resetStateOnStartup', () => {
     const tx = db.createTransaction(cpE, 1, 'RSTENERGY', 10000, oldDate, 'rfid');
     // updateTransactionPowerEnergy stocke energy = energyWh - meter_start
     // donc on passe 12500 (absolu) → energy = 12500 - 10000 = 2500
-    db.updateTransactionPowerEnergy(tx.transaction_id, 3000, 12500);
+    db.updateTransactionPowerEnergy(cpE, tx.transaction_id, 3000, 12500);
     db.resetStateOnStartup();
-    const closed = db.getTransactionByTransactionId(tx.transaction_id);
-    expect(closed.status).toBe('Completed');
-    expect(closed.meter_stop).toBe(12500); // meter_start(10000) + energy(2500)
-    expect(closed.energy).toBeNull();
-  });
-
-  it('laisse meter_stop à null si energy est null', () => {
-    const oldDate = new Date(Date.now() - 400 * 24 * 60 * 60 * 1000).toISOString();
-    db.upsertChargepoint('CP-RST-NOENERGY', { connected: 1, initialized: 1 });
-    const cpN = db.getChargepointByIdentity('CP-RST-NOENERGY').id;
-    const tx = db.createTransaction(cpN, 1, 'RSTNOENERGY', 5000, oldDate, 'rfid');
-    db.resetStateOnStartup();
-    const closed = db.getTransactionByTransactionId(tx.transaction_id);
-    expect(closed.status).toBe('Completed');
-    expect(closed.meter_stop).toBeNull();
+    const after = db.getTransactionByTransactionId(cpE, tx.transaction_id);
+    expect(after.status).toBe('Active');
+    expect(after.power).toBeNull();
+    expect(after.energy).toBe(2500);
+    expect(after.meter_stop).toBeNull();
+    // l'arrêt réel envoyé ensuite par la borne clôt normalement la session
+    const { closed, tx: stopped } = db.stopTransaction(
+      cpE,
+      tx.transaction_id,
+      14000,
+      new Date().toISOString(),
+      'Local'
+    );
+    expect(closed).toBe(true);
+    expect(stopped.closed_by).toBe('station');
+    expect(stopped.meter_stop).toBe(14000);
   });
 
   it('remet cnstatus=null sur tous les connecteurs', () => {
@@ -1014,19 +1045,27 @@ describe('database — resetStateOnStartup', () => {
     expect(connectors[0].cnstatus).toBeNull();
   });
 
-  it('retourne le nombre correct d\'enregistrements modifiés', () => {
+  it('retourne le nombre de bornes remises à zéro et de transactions laissées actives', () => {
     db.upsertChargepoint('CP-RST-COUNT', { connected: 1 });
     const cpCount = db.getChargepointByIdentity('CP-RST-COUNT').id;
-    db.createTransaction(cpCount, 1, 'RSTTAG2', 0, new Date().toISOString(), 'rfid');
+    const tx = db.createTransaction(cpCount, 1, 'RSTTAG2', 0, new Date().toISOString(), 'rfid');
     const result = db.resetStateOnStartup();
     expect(result.chargepoints).toBeGreaterThanOrEqual(1);
     expect(result.transactions).toBeGreaterThanOrEqual(1);
     expect(result.connectors).toBeGreaterThanOrEqual(0);
+    // un 2e appel compte toujours les mêmes transactions, toujours actives
+    expect(db.resetStateOnStartup().transactions).toBe(result.transactions);
+    expect(db.getTransactionByTransactionId(cpCount, tx.transaction_id).status).toBe('Active');
   });
 
-  it('est idempotent : un 2e appel ne ferme plus de transactions', () => {
-    const result = db.resetStateOnStartup();
-    expect(result.transactions).toBe(0);
+  afterAll(() => {
+    // ne pas laisser les sessions de ce bloc aux tests suivants (KPI, connecteurs…)
+    db.getDb()
+      .prepare(
+        `DELETE FROM transactions WHERE chargepoint_id IN
+           (SELECT id FROM chargepoints WHERE identity LIKE 'CP-RST-%')`
+      )
+      .run();
   });
 });
 
@@ -1060,6 +1099,114 @@ describe('database — upsertConnector composite evse_id + connector_id', () => 
     const c2 = db.getConnectorByChargepointAndId(cpId, 1, 2); // EVSE2-C1
     expect(c1?.evse_id).toBe(1);
     expect(c2?.evse_id).toBe(2);
+  });
+});
+
+// ── remapConnectorsForProtocol — changement de version OCPP (TX-23) ──
+describe('database — remapConnectorsForProtocol', () => {
+  let cpId;
+  const rows = () => db.getConnectorsByChargepoint(cpId);
+
+  beforeAll(() => {
+    db.upsertChargepoint('CP-REMAP', {});
+    cpId = db.getChargepointByIdentity('CP-REMAP').id;
+  });
+
+  it('1.6 → 2.0.1 : le connecteur N devient EVSE N connecteur 1, réglages conservés', () => {
+    const c = db.upsertConnector(cpId, 1, 'Available', 'NoError', null, null, null);
+    db.updateConnectorFields(c.id, { connector_name: 'Prise A', connector_power: 22000, connector_type: 'Type2' });
+    db.updateConnectorMeterValue(cpId, 1, 1500);
+    db.remapConnectorsForProtocol(cpId, '2.0.1');
+    const list = rows();
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({
+      id: c.id,
+      evse_id: 1,
+      connector_id: 1,
+      connector_name: 'Prise A',
+      connector_power: 22000,
+      connector_type: 'Type2',
+      cnstatus: 'Unavailable',
+      meter_value: null,
+    });
+  });
+
+  it('retour en 1.6 : une seule ligne (NULL, 1), nom conservé', () => {
+    db.upsertConnector(cpId, 1, 'Available', 'NoError', null, null, null, 1, 'Available');
+    db.remapConnectorsForProtocol(cpId, '1.6');
+    const list = rows();
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({ evse_id: null, connector_id: 1, connector_name: 'Prise A' });
+    // la StatusNotification 1.6 suivante met à jour cette ligne, sans en créer une autre
+    db.upsertConnector(cpId, 1, 'Available', 'NoError', null, null, null);
+    expect(rows()).toHaveLength(1);
+  });
+
+  it('passage en 1.6 : le nom de l’EVSE sert de nom de connecteur s’il n’en a pas', () => {
+    db.upsertChargepoint('CP-REMAP-EVSE', {});
+    const id = db.getChargepointByIdentity('CP-REMAP-EVSE').id;
+    db.upsertEvse(id, 2, 'Available');
+    db.updateEvseName(id, 2, 'Borne gauche');
+    db.upsertConnector(id, 1, 'Available', 'NoError', null, null, null, 2);
+    db.remapConnectorsForProtocol(id, '1.6');
+    const list = db.getConnectorsByChargepoint(id);
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({ evse_id: null, connector_id: 2, connector_name: 'Borne gauche' });
+  });
+
+  it('doublon déjà présent (ancien changement de version) : la ligne de l’ancienne version est supprimée', () => {
+    db.upsertConnector(cpId, 1, 'Available', 'NoError', null, null, null, 1); // reste d'un passage en 2.0.1
+    expect(rows()).toHaveLength(2);
+    db.remapConnectorsForProtocol(cpId, '1.6');
+    const list = rows();
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({ evse_id: null, connector_id: 1, connector_name: 'Prise A' });
+
+    db.remapConnectorsForProtocol(cpId, '2.0.1');
+    db.upsertConnector(cpId, 1, 'Available', 'NoError', null, null, null); // reste d'un passage en 1.6
+    db.remapConnectorsForProtocol(cpId, '2.0.1');
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0]).toMatchObject({ evse_id: 1, connector_id: 1, connector_name: 'Prise A' });
+  });
+
+  it('passage en 1.6 : les EVSE à plusieurs connecteurs (cas ambigu) sont supprimés', () => {
+    db.upsertChargepoint('CP-REMAP-MULTI', {});
+    const id = db.getChargepointByIdentity('CP-REMAP-MULTI').id;
+    db.upsertConnector(id, 1, 'Available', 'NoError', null, null, null, 1);
+    db.upsertConnector(id, 2, 'Available', 'NoError', null, null, null, 1);
+    db.upsertConnector(id, 1, 'Available', 'NoError', null, null, null, 2);
+    db.remapConnectorsForProtocol(id, '1.6');
+    const list = db.getConnectorsByChargepoint(id);
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({ evse_id: null, connector_id: 2 });
+  });
+
+  it('ne touche pas aux connecteurs des autres bornes', () => {
+    db.upsertChargepoint('CP-REMAP-OTHER', {});
+    const other = db.getChargepointByIdentity('CP-REMAP-OTHER').id;
+    db.upsertConnector(other, 1, 'Charging', 'NoError', null, null, null);
+    db.remapConnectorsForProtocol(cpId, '2.0.1');
+    expect(db.getConnectorsByChargepoint(other)[0]).toMatchObject({ evse_id: null, cnstatus: 'Charging' });
+  });
+});
+
+// ── getEvsesByChargepoint — dernière mise à jour ──
+describe('database — getEvsesByChargepoint updated_at', () => {
+  it('renvoie le dernier changement des connecteurs de chaque EVSE', () => {
+    db.upsertChargepoint('CP-EVSE-UPD', {});
+    const id = db.getChargepointByIdentity('CP-EVSE-UPD').id;
+    db.upsertEvse(id, 1, 'Available');
+    db.upsertEvse(id, 2, 'Available');
+    db.upsertConnector(id, 1, 'Available', 'NoError', null, null, null, 1);
+    db.upsertConnector(id, 2, 'Available', 'NoError', null, null, null, 1);
+    const raw = db.getDb();
+    raw.prepare('UPDATE connectors SET updated_at = ? WHERE chargepoint_id = ? AND connector_id = 1').run('2026-01-01 10:00:00', id);
+    raw.prepare('UPDATE connectors SET updated_at = ? WHERE chargepoint_id = ? AND connector_id = 2').run('2026-01-02 10:00:00', id);
+    const evses = db.getEvsesByChargepoint(id);
+    expect(evses.map((e) => [e.evse_id, e.updated_at])).toEqual([
+      [1, '2026-01-02 10:00:00'],
+      [2, null],
+    ]);
   });
 });
 
@@ -1198,11 +1345,11 @@ describe('database — getDashboardChartData / getChargingKpi', () => {
 
     // Transaction complétée : meter_start=0, meter_stop=5000 => 5 kWh
     const tx1 = db.createTransaction(cpId, 1, 'TAG-KPI', 0, TODAY, 'rfid');
-    db.stopTransaction(tx1.transaction_id, 5000, TODAY, 'Local');
+    db.stopTransaction(cpId, tx1.transaction_id, 5000, TODAY, 'Local');
 
     // Transaction active : energy = 2000 Wh net => 2 kWh
     const tx2 = db.createTransaction(cpId, 2, 'TAG-KPI', 0, TODAY, 'rfid');
-    db.updateTransactionPowerEnergy(tx2.transaction_id, null, 2000);
+    db.updateTransactionPowerEnergy(cpId, tx2.transaction_id, null, 2000);
   });
 
   describe('getDashboardChartData', () => {
@@ -1317,7 +1464,7 @@ describe('database — getTransactions pagination', () => {
     cpId = db.getChargepointByIdentity('CP-PAGTEST').id;
     for (let i = 0; i < 5; i++) {
       const tx = db.createTransaction(cpId, 1, 'TAG-PAG', i * 100, START, 'local');
-      if (i < 3) db.stopTransaction(tx.transaction_id, (i + 1) * 100, STOP, 'Local');
+      if (i < 3) db.stopTransaction(cpId, tx.transaction_id, (i + 1) * 100, STOP, 'Local');
     }
   });
 
@@ -1382,6 +1529,74 @@ describe('database — Error Events', () => {
     expect(e.vendor_id).toBe('ACME');
     expect(e.vendor_error_code).toBe('E42');
     expect(e.info).toBe('Ground fault detected');
+  });
+
+  it('CONF-21 — un relevé de la borne ne remplace pas une valeur verrouillée', () => {
+    db.upsertChargepointConfig(cpId, 'LockedKey', 'true', false, true);
+    db.upsertChargepointConfig(cpId, 'FreeKey', '10', false);
+    db.bulkUpsertChargepointConfig(cpId, [
+      { key: 'LockedKey', value: 'false', readonly: false },
+      { key: 'FreeKey', value: '20', readonly: false },
+    ]);
+    expect(db.getChargepointConfigByKey(cpId, 'LockedKey')).toMatchObject({ value: 'true', is_override: 1 });
+    expect(db.getChargepointConfigByKey(cpId, 'FreeKey').value).toBe('20');
+    // « Modifier » sur une clé verrouillée change toujours la valeur
+    db.upsertChargepointConfig(cpId, 'LockedKey', 'false', false, true);
+    expect(db.getChargepointConfigByKey(cpId, 'LockedKey').value).toBe('false');
+
+    db.upsertChargepointVariable(cpId, 'AuthCtrlr', 'AuthorizeRemoteStart', 'Actual', 'true');
+    db.setChargepointVariableOverride(cpId, 'AuthCtrlr', 'AuthorizeRemoteStart', 'Actual', true);
+    db.upsertReportedChargepointVariable(cpId, 'AuthCtrlr', 'AuthorizeRemoteStart', 'Actual', 'false');
+    db.upsertReportedChargepointVariable(cpId, 'AuthCtrlr', 'Enabled', 'Actual', 'true');
+    expect(db.getChargepointVariableByKey(cpId, 'AuthCtrlr', 'AuthorizeRemoteStart')).toMatchObject({ value: 'true', is_override: 1 });
+    expect(db.getChargepointVariableByKey(cpId, 'AuthCtrlr', 'Enabled').value).toBe('true');
+    db.upsertChargepointVariable(cpId, 'AuthCtrlr', 'AuthorizeRemoteStart', 'Actual', 'false');
+    expect(db.getChargepointVariableByKey(cpId, 'AuthCtrlr', 'AuthorizeRemoteStart').value).toBe('false');
+  });
+
+  it('updateErrorEvent complète une entrée sans écraser les champs non fournis', () => {
+    const id = db.insertErrorEvent(cpId, 'status_error', {
+      ocpp_version: '2.0.1',
+      evse_id: 2,
+      status: 'Faulted',
+    });
+    expect(id).toBeGreaterThan(0);
+    db.updateErrorEvent(id, { error_code: 'PowerMeterFailure', info: 'compteur', connector_id: 1 });
+    const e = db.getErrorEvents({ chargepoint_id: cpId }).find((x) => x.id === Number(id));
+    expect(e.status).toBe('Faulted');
+    expect(e.error_code).toBe('PowerMeterFailure');
+    expect(e.info).toBe('compteur');
+    expect(e.connector_id).toBe(1);
+    expect(e.evse_id).toBe(2);
+  });
+
+  it('filtre level : blocking = Faulted, warning = autre statut ou null', () => {
+    db.upsertChargepoint('EE-CP-LEVEL', { cpstatus: 'Available' });
+    const lvlCp = db.getChargepointByIdentity('EE-CP-LEVEL').id;
+    const faulted = db.insertErrorEvent(lvlCp, 'status_error', {
+      connector_id: 1,
+      status: 'Faulted',
+      error_code: 'OtherError',
+    });
+    const charging = db.insertErrorEvent(lvlCp, 'status_error', {
+      connector_id: 1,
+      status: 'Charging',
+      error_code: 'HighTemperature',
+    });
+    const noStatus = db.insertErrorEvent(lvlCp, 'status_error', {
+      ocpp_version: '2.0.1',
+      evse_id: 1,
+      error_code: 'X1',
+    });
+    db.insertErrorEvent(lvlCp, 'disconnect', {});
+
+    const ids = (level) =>
+      db
+        .getErrorEvents({ chargepoint_id: lvlCp, level })
+        .map((e) => e.id)
+        .sort((a, b) => a - b);
+    expect(ids('blocking')).toEqual([Number(faulted)]);
+    expect(ids('warning')).toEqual([Number(charging), Number(noStatus)]);
   });
 
   it('insère un disconnect sans champs optionnels', () => {
@@ -1504,24 +1719,24 @@ describe('database — Transaction Values (nouvelles métriques)', () => {
   });
 
   it('insère une entrée temperature (INSERT)', () => {
-    db.upsertTransactionValues(txId, { tempEntry: { x: 1000, y: 42.5 } });
-    const row = db.getTransactionValues(txId);
+    db.upsertTransactionValues(cpId, txId, { tempEntry: { x: 1000, y: 42.5 } });
+    const row = db.getTransactionValues(cpId, txId);
     const temp = JSON.parse(row.temperature);
     expect(temp).toHaveLength(1);
     expect(temp[0]).toEqual({ x: 1000, y: 42.5 });
   });
 
   it('appende une entrée temperature (UPDATE)', () => {
-    db.upsertTransactionValues(txId, { tempEntry: { x: 1060, y: 43.1 } });
-    const row = db.getTransactionValues(txId);
+    db.upsertTransactionValues(cpId, txId, { tempEntry: { x: 1060, y: 43.1 } });
+    const row = db.getTransactionValues(cpId, txId);
     const temp = JSON.parse(row.temperature);
     expect(temp).toHaveLength(2);
     expect(temp[1].y).toBeCloseTo(43.1);
   });
 
   it('insère une entrée tension triphasée', () => {
-    db.upsertTransactionValues(txId, { tensionEntry: { x: 1000, l1: 230.1, l2: 229.8, l3: 231.0 } });
-    const row = db.getTransactionValues(txId);
+    db.upsertTransactionValues(cpId, txId, { tensionEntry: { x: 1000, l1: 230.1, l2: 229.8, l3: 231.0 } });
+    const row = db.getTransactionValues(cpId, txId);
     const tension = JSON.parse(row.tension);
     expect(tension).toHaveLength(1);
     expect(tension[0].l1).toBeCloseTo(230.1);
@@ -1530,35 +1745,35 @@ describe('database — Transaction Values (nouvelles métriques)', () => {
   });
 
   it('appende une entrée tension (UPDATE)', () => {
-    db.upsertTransactionValues(txId, { tensionEntry: { x: 1060, l1: 228.5, l2: null, l3: null } });
-    const row = db.getTransactionValues(txId);
+    db.upsertTransactionValues(cpId, txId, { tensionEntry: { x: 1060, l1: 228.5, l2: null, l3: null } });
+    const row = db.getTransactionValues(cpId, txId);
     const tension = JSON.parse(row.tension);
     expect(tension).toHaveLength(2);
   });
 
   it('insère une entrée frequence', () => {
-    db.upsertTransactionValues(txId, { freqEntry: { x: 1000, y: 50.02 } });
-    const row = db.getTransactionValues(txId);
+    db.upsertTransactionValues(cpId, txId, { freqEntry: { x: 1000, y: 50.02 } });
+    const row = db.getTransactionValues(cpId, txId);
     const freq = JSON.parse(row.frequence);
     expect(freq).toHaveLength(1);
     expect(freq[0].y).toBeCloseTo(50.02);
   });
 
   it('appende une entrée frequence (UPDATE)', () => {
-    db.upsertTransactionValues(txId, { freqEntry: { x: 1060, y: 49.98 } });
-    const row = db.getTransactionValues(txId);
+    db.upsertTransactionValues(cpId, txId, { freqEntry: { x: 1060, y: 49.98 } });
+    const row = db.getTransactionValues(cpId, txId);
     const freq = JSON.parse(row.frequence);
     expect(freq).toHaveLength(2);
   });
 
   it('insère toutes les nouvelles métriques en une seule opération', () => {
     const tx2 = db.createTransaction(cpId, 1, 'TV-TAG-2', 0, '2026-01-02T10:00:00Z', 'local');
-    db.upsertTransactionValues(tx2.transaction_id, {
+    db.upsertTransactionValues(cpId, tx2.transaction_id, {
       tempEntry: { x: 2000, y: 35.0 },
       tensionEntry: { x: 2000, l1: 230.0, l2: null, l3: null },
       freqEntry: { x: 2000, y: 50.0 },
     });
-    const row = db.getTransactionValues(tx2.transaction_id);
+    const row = db.getTransactionValues(cpId, tx2.transaction_id);
     expect(JSON.parse(row.temperature)).toHaveLength(1);
     expect(JSON.parse(row.tension)).toHaveLength(1);
     expect(JSON.parse(row.frequence)).toHaveLength(1);
@@ -1566,8 +1781,8 @@ describe('database — Transaction Values (nouvelles métriques)', () => {
 
   it('les colonnes nouvelles restent null si non fournies', () => {
     const tx3 = db.createTransaction(cpId, 1, 'TV-TAG-3', 0, '2026-01-03T10:00:00Z', 'local');
-    db.upsertTransactionValues(tx3.transaction_id, { energieEntry: { x: 3000, power: 7000, offer: null, energy: 100 } });
-    const row = db.getTransactionValues(tx3.transaction_id);
+    db.upsertTransactionValues(cpId, tx3.transaction_id, { energieEntry: { x: 3000, power: 7000, offer: null, energy: 100 } });
+    const row = db.getTransactionValues(cpId, tx3.transaction_id);
     expect(row.temperature).toBeNull();
     expect(row.tension).toBeNull();
     expect(row.frequence).toBeNull();
@@ -1978,9 +2193,9 @@ describe('database — getInitialChargepointVariableByKey', () => {
   });
 });
 
-// ── getTransactionFull ──
-describe('database — getTransactionFull', () => {
-  let cpId, siteId, txId;
+// ── getTransactionFullById ──
+describe('database — getTransactionFullById', () => {
+  let cpId, siteId, txId, txRowId;
   const START = '2026-06-01T10:00:00Z';
 
   beforeAll(() => {
@@ -1993,15 +2208,16 @@ describe('database — getTransactionFull', () => {
       .run(cpId, 1, 'Prise Complète');
     const tx = db.createTransaction(cpId, 1, 'TAGFULL', 5000, START, 'rfid');
     txId = tx.transaction_id;
+    txRowId = tx.id;
   });
 
-  it('retourne undefined pour un transaction_id inexistant', () => {
-    const result = db.getTransactionFull('TX-DOES-NOT-EXIST');
+  it('retourne undefined pour un identifiant inexistant', () => {
+    const result = db.getTransactionFullById(999999);
     expect(result).toBeUndefined();
   });
 
   it('retourne la transaction avec les champs enrichis', () => {
-    const result = db.getTransactionFull(txId);
+    const result = db.getTransactionFullById(txRowId);
     expect(result).toBeDefined();
     expect(result.transaction_id).toBe(txId);
     expect(result.chargepoint_name).toBe('Borne Complète');
@@ -2012,15 +2228,15 @@ describe('database — getTransactionFull', () => {
   });
 
   it('retourne has_values=0 si aucune donnée de mesure', () => {
-    const result = db.getTransactionFull(txId);
+    const result = db.getTransactionFullById(txRowId);
     expect(result.has_values).toBe(0);
   });
 
   it('retourne has_values=1 si des données de mesure existent', () => {
-    db.upsertTransactionValues(txId, {
+    db.upsertTransactionValues(cpId, txId, {
       energieEntry: { x: Date.now(), power: 3000, offer: 3200, energy: 1000 },
     });
-    const result = db.getTransactionFull(txId);
+    const result = db.getTransactionFullById(txRowId);
     expect(result.has_values).toBe(1);
   });
 });
@@ -2054,5 +2270,1243 @@ describe('database — updateChargepoint password handling', () => {
     const before = db.getChargepointById(cpId);
     const updated = db.updateChargepoint(cpId, { identity: 'TESTPWDCP' });
     expect(updated.password).toBe(before.password);
+  });
+});
+
+// ── Tarification du kWh par site ──
+describe('database — tarification (coût figé à la clôture)', () => {
+  let siteId;
+  let cpId;
+  const START = '2026-01-12T20:00:00Z'; // lundi 21:00 à Paris
+  const STOP = '2026-01-12T22:00:00Z'; // lundi 23:00 à Paris
+
+  const grid = (hp = 0.25, hc = 0.15) => ({
+    currency: 'EUR',
+    timezone: 'Europe/Paris',
+    default_price_per_kwh: 0.3,
+    periods: [
+      {
+        label: 'HP',
+        days: '1,2,3,4,5,6,7',
+        start_time: '06:00',
+        end_time: '22:00',
+        price_per_kwh: hp,
+      },
+      {
+        label: 'HC',
+        days: '1,2,3,4,5,6,7',
+        start_time: '22:00',
+        end_time: '06:00',
+        price_per_kwh: hc,
+      },
+    ],
+  });
+
+  beforeAll(() => {
+    siteId = db.createSite('Tariff Site', null).id;
+    cpId = db.createChargepoint('CP-TARIFF-1', 'Tariff CP', null, 1, siteId).id;
+  });
+
+  it('a des valeurs par défaut (EUR, Europe/Paris, pas de prix)', () => {
+    const t = db.getSiteTariff(siteId);
+    expect(t).toMatchObject({
+      site_id: siteId,
+      currency: 'EUR',
+      timezone: 'Europe/Paris',
+      default_price_per_kwh: null,
+      periods: [],
+    });
+    expect(db.getSiteTariff(999999)).toBeNull();
+  });
+
+  it("ne calcule aucun coût tant que le site n'a pas de prix", () => {
+    const tx = db.createTransaction(cpId, 1, 'TAG-T0', 0, START, 'rfid');
+    const stopped = db.stopTransaction(cpId, tx.transaction_id, 10000, STOP, 'Local').tx;
+    expect(stopped.status).toBe('Completed');
+    expect(stopped.cost).toBeNull();
+    expect(stopped.cost_details).toBeNull();
+  });
+
+  it('replaceSiteTariff remplace la grille de façon atomique', () => {
+    db.replaceSiteTariff(siteId, grid());
+    let t = db.getSiteTariff(siteId);
+    expect(t.default_price_per_kwh).toBe(0.3);
+    expect(t.periods).toHaveLength(2);
+
+    t = db.replaceSiteTariff(siteId, {
+      currency: 'EUR',
+      timezone: 'Europe/Paris',
+      default_price_per_kwh: 0.2,
+      periods: [],
+    });
+    expect(t.periods).toEqual([]);
+    expect(t.default_price_per_kwh).toBe(0.2);
+    db.replaceSiteTariff(siteId, grid());
+  });
+
+  it('fige le coût et le détail à la clôture', () => {
+    const tx = db.createTransaction(cpId, 1, 'TAG-T1', 0, START, 'rfid');
+    const stopped = db.stopTransaction(cpId, tx.transaction_id, 10000, STOP, 'Local').tx;
+    expect(stopped.cost).toBe(2);
+    expect(stopped.cost_currency).toBe('EUR');
+    const details = JSON.parse(stopped.cost_details);
+    expect(details.method).toBe('prorata');
+    expect(details.timezone).toBe('Europe/Paris');
+    expect(details.segments.map((s) => s.label)).toEqual(['HP', 'HC']);
+  });
+
+  it('utilise les MeterValues enregistrés pour découper le coût', () => {
+    const tx = db.createTransaction(cpId, 1, 'TAG-T2', 0, START, 'rfid');
+    db.upsertTransactionValues(cpId, tx.transaction_id, {
+      energieEntry: { x: Date.parse(START) / 1000 + 1800, power: 18000, energy: 9000 },
+    });
+    const stopped = db.stopTransaction(cpId, tx.transaction_id, 10000, STOP, 'Local').tx;
+    expect(stopped.cost).toBe(2.43);
+    expect(JSON.parse(stopped.cost_details).method).toBe('meter');
+  });
+
+  it("modifier la grille ensuite ne change pas le coût d'une session clôturée", () => {
+    const tx = db.createTransaction(cpId, 1, 'TAG-T3', 0, START, 'rfid');
+    db.stopTransaction(cpId, tx.transaction_id, 10000, STOP, 'Local');
+    db.replaceSiteTariff(siteId, grid(1, 1));
+    expect(db.getTransactionByTransactionId(cpId, tx.transaction_id).cost).toBe(2);
+    // un StopTransaction en double ne recalcule pas non plus
+    db.stopTransaction(cpId, tx.transaction_id, 10000, STOP, 'Local');
+    expect(db.getTransactionByTransactionId(cpId, tx.transaction_id).cost).toBe(2);
+    db.replaceSiteTariff(siteId, grid());
+  });
+
+  it('ne bloque pas la clôture si le calcul échoue', () => {
+    // table des tranches absente → exception interne attrapée, la clôture aboutit quand même
+    db.getDb().exec('ALTER TABLE site_tariff_periods RENAME TO site_tariff_periods_bak');
+    let stopped;
+    try {
+      const tx = db.createTransaction(cpId, 1, 'TAG-T5', 0, START, 'rfid');
+      stopped = db.stopTransaction(cpId, tx.transaction_id, 10000, STOP, 'Local').tx;
+    } finally {
+      db.getDb().exec('ALTER TABLE site_tariff_periods_bak RENAME TO site_tariff_periods');
+    }
+    expect(stopped.status).toBe('Completed');
+    expect(stopped.cost).toBeNull();
+  });
+
+  it('resetStateOnStartup ne fige pas le coût : la session reste active', () => {
+    const tx = db.createTransaction(cpId, 1, 'TAG-T6', 0, START, 'rfid');
+    db.updateTransactionPowerEnergy(cpId, tx.transaction_id, null, 10000);
+    db.resetStateOnStartup();
+    const after = db.getTransactionByTransactionId(cpId, tx.transaction_id);
+    expect(after.status).toBe('Active');
+    expect(after.cost).toBeNull();
+    // le coût est figé à la vraie clôture
+    db.stopTransaction(cpId, tx.transaction_id, 10000, STOP, 'Local');
+    const stopped = db.getTransactionByTransactionId(cpId, tx.transaction_id);
+    expect(stopped.cost).not.toBeNull();
+    expect(stopped.cost_currency).toBe('EUR');
+  });
+
+  it('expose costByCurrency dans les stats paginées', () => {
+    const res = db.getTransactions({ limit: 50, offset: 0, site_id: siteId });
+    expect(res.stats.costByCurrency).toEqual([
+      expect.objectContaining({ currency: 'EUR', total: expect.any(Number) }),
+    ]);
+    expect(res.stats.costByCurrency[0].total).toBeGreaterThan(0);
+    const row = res.data.find((r) => r.cost !== null);
+    expect(row.cost_currency).toBe('EUR');
+  });
+
+  it('supprime les tranches avec le site (ON DELETE CASCADE)', () => {
+    const site = db.createSite('Tariff Cascade', null);
+    db.replaceSiteTariff(site.id, grid());
+    db.deleteSite(site.id);
+    const n = db
+      .getDb()
+      .prepare('SELECT COUNT(*) AS n FROM site_tariff_periods WHERE site_id = ?')
+      .get(site.id).n;
+    expect(n).toBe(0);
+  });
+});
+
+// ── Catégorie des badges (pro / perso) ──
+describe('database — catégorie des badges et rapport de remboursement', () => {
+  let siteA;
+  let siteB;
+  let cpA;
+  let cpB;
+  let alice;
+  let bob;
+  const START = '2026-02-10T10:00:00Z';
+  const STOP = '2026-02-10T12:00:00Z';
+
+  const run = (cpId, tag, kwh, start = START) => {
+    const tx = db.createTransaction(cpId, 1, tag, 0, start, 'rfid');
+    db.stopTransaction(cpId, tx.transaction_id, kwh * 1000, STOP, 'Local');
+    return tx;
+  };
+
+  beforeAll(() => {
+    siteA = db.createSite('Siège cat', null).id;
+    siteB = db.createSite('Domicile cat', null).id;
+    db.replaceSiteTariff(siteA, {
+      currency: 'EUR',
+      timezone: 'Europe/Paris',
+      default_price_per_kwh: 0.2,
+      periods: [],
+    });
+    cpA = db.createChargepoint('CP-CAT-A', 'A', null, 1, siteA).id;
+    cpB = db.createChargepoint('CP-CAT-B', 'B', null, 1, siteB).id;
+    alice = db.createUser('alice-cat@test.com', 'Passw0rd!x', 'user', 'AliceCat').id;
+    bob = db.createUser('bob-cat@test.com', 'Passw0rd!x', 'user', 'BobCat').id;
+    // Badges globaux (site_id NULL), valables sur les deux sites
+    db.createIdTag('CATALICEPRO', alice, null, 'Alice pro', null, 1, 'ISO14443', null, 'pro');
+    db.createIdTag('CATALICEPERSO', alice, null, 'Alice perso');
+    db.createIdTag('CATBOBPRO', bob, null, 'Bob pro', null, 1, 'ISO14443', null, 'pro');
+    run(cpA, 'CATALICEPRO', 10);
+    run(cpA, 'CATALICEPRO', 5);
+    run(cpA, 'CATALICEPERSO', 7);
+    run(cpA, 'CATBOBPRO', 3);
+    run(cpB, 'CATALICEPRO', 20);
+    run(cpB, 'CATALICEPERSO', 4);
+  });
+
+  it('crée un badge « perso » par défaut et accepte « pro »', () => {
+    expect(db.getIdTagByTag('CATALICEPERSO', null).category).toBe('perso');
+    expect(db.getIdTagByTag('CATALICEPRO', null).category).toBe('pro');
+  });
+
+  it('met à jour la catégorie sans la modifier si elle est omise', () => {
+    const tag = db.createIdTag('CATUPDATE1', null, null, null);
+    expect(db.updateIdTag(tag.id, { category: 'pro' }).category).toBe('pro');
+    expect(db.updateIdTag(tag.id, { description: 'x' }).category).toBe('pro');
+    expect(db.updateIdTag(tag.id, { category: 'perso' }).category).toBe('perso');
+  });
+
+  it('refuse une catégorie inconnue (contrainte CHECK)', () => {
+    expect(() =>
+      db.createIdTag('CATBADVAL1', null, null, null, null, 1, 'ISO14443', null, 'xx')
+    ).toThrow();
+  });
+
+  it('expose tag_category dans les transactions', () => {
+    const tx = db.getTransactions({ chargepoint_id: cpA }).find((t) => t.id_tag === 'CATBOBPRO');
+    expect(tx.tag_category).toBe('pro');
+  });
+
+  it('filtre les transactions par catégorie (liste, total et stats)', () => {
+    const pro = db.getTransactions({ category: 'pro', site_id: siteA, limit: 50, offset: 0 });
+    expect(pro.total).toBe(3);
+    expect(pro.data.every((t) => t.tag_category === 'pro')).toBe(true);
+    expect(pro.stats.totalEnergy).toBe(18000);
+    const perso = db.getTransactions({ category: 'perso', site_id: siteA });
+    expect(perso).toHaveLength(1);
+    expect(perso[0].id_tag).toBe('CATALICEPERSO');
+  });
+
+  it("filtre les transactions de l'utilisateur par catégorie et calcule les stats filtrées", () => {
+    const mine = db.getUserTransactions(alice, { category: 'pro', limit: 50, offset: 0 });
+    expect(mine.total).toBe(3);
+    const stats = db.getUserTransactionStats(alice, { category: 'pro' });
+    expect(stats.filtered.totalSessions).toBe(3);
+    expect(stats.filtered.totalEnergy).toBe(35);
+    expect(stats.allTime.totalSessions).toBe(5);
+  });
+
+  it('agrège le remboursement par site et salarié (pro par défaut)', () => {
+    const rows = db.getReimbursementReport({});
+    const find = (site, user) => rows.filter((r) => r.site_id === site && r.user_id === user);
+    expect(rows.every((r) => r.category === 'pro')).toBe(true);
+    expect(find(siteA, alice)).toEqual([
+      expect.objectContaining({ sessions: 2, energy_kwh: 15, cost: 3, currency: 'EUR' }),
+    ]);
+    expect(find(siteA, bob)[0]).toMatchObject({ sessions: 1, energy_kwh: 3 });
+    // Site sans tarif : pas de coût
+    expect(find(siteB, alice)).toEqual([
+      expect.objectContaining({ sessions: 1, energy_kwh: 20, cost: null }),
+    ]);
+  });
+
+  it('limite le rapport aux sites autorisés, à la période et à la catégorie', () => {
+    expect(
+      db.getReimbursementReport({ site_ids: [siteB] }).every((r) => r.site_id === siteB)
+    ).toBe(true);
+    expect(db.getReimbursementReport({ site_id: siteA, category: 'perso' })).toEqual([
+      expect.objectContaining({ user_id: alice, sessions: 1, energy_kwh: 7 }),
+    ]);
+    expect(db.getReimbursementReport({ from: '2026-03-01' })).toEqual([]);
+    expect(db.getReimbursementReport({ to: '2026-01-01' })).toEqual([]);
+  });
+});
+
+// ── Historique figé : site, titulaire et catégorie enregistrés au démarrage de la session ──
+describe('database — historique figé des sessions', () => {
+  let siteA;
+  let siteB;
+  let cpId;
+  let paul;
+  let julie;
+  let tagId;
+  const START = '2026-04-10T10:00:00Z';
+  const STOP = '2026-04-10T12:00:00Z';
+
+  const sessionsOf = (cp) =>
+    db.getTransactions({ chargepoint_id: cp }).filter((t) => t.id_tag === 'FIGE-PAUL');
+  const report = () =>
+    db
+      .getReimbursementReport({ site_id: siteA })
+      .map(({ site_id, user_id, user_name, sessions, energy_kwh }) => ({
+        site_id,
+        user_id,
+        user_name,
+        sessions,
+        energy_kwh,
+      }));
+
+  beforeAll(() => {
+    siteA = db.createSite('Siège figé', null).id;
+    siteB = db.createSite('Domicile figé', null).id;
+    cpId = db.createChargepoint('CP-FIGE', 'Fige', null, 1, siteA).id;
+    paul = db.createUser('paul-fige@test.com', 'Passw0rd!x', 'user', 'Paul').id;
+    julie = db.createUser('julie-fige@test.com', 'Passw0rd!x', 'user', 'Julie').id;
+    tagId = db.createIdTag(
+      'FIGE-PAUL',
+      paul,
+      null,
+      'Paul pro',
+      null,
+      1,
+      'ISO14443',
+      null,
+      'pro'
+    ).id;
+    const tx = db.createTransaction(cpId, 1, 'FIGE-PAUL', 0, START, 'rfid');
+    db.stopTransaction(cpId, tx.transaction_id, 8000, STOP, 'Local');
+  });
+
+  it('enregistre au démarrage le site, le titulaire, son nom et la catégorie', () => {
+    const [tx] = sessionsOf(cpId);
+    expect(tx).toMatchObject({
+      site_id: siteA,
+      user_id: paul,
+      user_name: 'Paul',
+      tag_category: 'pro',
+      tag_user_id: paul,
+      tag_username: 'Paul',
+      site_name: 'Siège figé',
+    });
+  });
+
+  it('changer la catégorie ou le titulaire du badge ne réécrit pas le passé', () => {
+    const before = report();
+    db.updateIdTag(tagId, { category: 'perso', user_id: julie });
+    expect(sessionsOf(cpId)[0]).toMatchObject({ tag_category: 'pro', tag_user_id: paul });
+    expect(report()).toEqual(before);
+    expect(db.getUserTransactions(paul, { limit: 50, offset: 0 }).total).toBe(1);
+    expect(db.getUserTransactions(julie, { limit: 50, offset: 0 }).total).toBe(0);
+    // Une nouvelle session suit le badge modifié
+    const tx = db.createTransaction(cpId, 2, 'FIGE-PAUL', 0, START, 'rfid');
+    expect(db.getTransactionById(tx.id)).toMatchObject({ user_id: julie, tag_category: 'perso' });
+    db.stopTransaction(cpId, tx.transaction_id, 1000, STOP, 'Local');
+    db.updateIdTag(tagId, { category: 'pro', user_id: paul });
+  });
+
+  it('un badge de même code créé ensuite sur le site ne capte pas les sessions passées', () => {
+    const before = report();
+    db.createIdTag('FIGE-PAUL', julie, siteA, 'doublon', null, 1, 'ISO14443', null, 'perso');
+    expect(report()).toEqual(before);
+  });
+
+  it('supprimer le badge garde la session dans le remboursement et dans « Mes transactions »', () => {
+    const before = report();
+    db.deleteIdTag(tagId);
+    expect(report()).toEqual(before);
+    expect(db.getUserTransactions(paul, { category: 'pro', limit: 50, offset: 0 }).total).toBe(1);
+  });
+
+  it('déplacer la borne laisse la session (et son tarif) au site de démarrage', () => {
+    const before = report();
+    db.assignChargepointToSite(cpId, siteB);
+    expect(report()).toEqual(before);
+    expect(db.getReimbursementReport({ site_id: siteB }).some((r) => r.user_id === paul)).toBe(
+      false
+    );
+    const [tx] = sessionsOf(cpId).filter((t) => t.user_id === paul);
+    expect(tx).toMatchObject({
+      site_id: siteA,
+      chargepoint_site_id: siteB,
+      site_name: 'Siège figé',
+    });
+  });
+
+  it('supprimer le compte anonymise ses sessions sans les retirer du remboursement', () => {
+    const label = `Supprimé #${paul}`;
+    db.deleteUser(paul, label);
+    expect(report()).toEqual([
+      expect.objectContaining({ site_id: siteA, user_id: paul, user_name: label, sessions: 1 }),
+    ]);
+    expect(sessionsOf(cpId).find((t) => t.user_id === paul).tag_username).toBe(label);
+  });
+
+  it('site_ids (périmètre) et site_id (filtre choisi) s’appliquent ensemble', () => {
+    const both = db.getTransactions({
+      site_ids: [siteA, siteB],
+      site_id: siteB,
+      limit: 50,
+      offset: 0,
+    });
+    expect(both.data.every((t) => t.site_id === siteB)).toBe(true);
+    expect(db.getReimbursementReport({ site_ids: [siteB], site_id: siteA })).toEqual([]);
+  });
+});
+
+// ── Lot 2 : autorisation, portée des badges, usage, réglage du site ──
+describe('database — badges et autorisation (lot 2)', () => {
+  let siteA;
+  let siteB;
+  let worker;
+  let cpA;
+
+  beforeAll(() => {
+    siteA = db.createSite('Siège lot2', null).id;
+    siteB = db.createSite('Domicile lot2', null, 0).id;
+    cpA = db.createChargepoint('CP-LOT2-A', 'A', null, 1, siteA).id;
+    worker = db.createUser('lot2-worker@test.com', 'Passw0rd!x', 'user', 'Ouvrier').id;
+    db.setUserSites(worker, [
+      { site_id: siteA, role: 'user', authorized: 1 },
+      { site_id: siteB, role: 'user', authorized: 1 },
+    ]);
+    db.createIdTag('LOT2GLOBAL', worker, null, null, null, 1, 'ISO14443', null, 'pro');
+    db.createIdTag('LOT2SITEB', worker, siteB, null);
+  });
+
+  it('réglage « badge web automatique » : autorisé par défaut, modifiable, conservé si absent', () => {
+    expect(db.getSiteById(siteA).auto_web_badge).toBe(1);
+    expect(db.getSiteById(siteB).auto_web_badge).toBe(0);
+    expect(db.updateSite(siteB, 'Domicile lot2', null).auto_web_badge).toBe(0);
+    expect(db.updateSite(siteB, 'Domicile lot2', null, 1).auto_web_badge).toBe(1);
+    db.updateSite(siteB, 'Domicile lot2', null, 0);
+    expect(db.updateSite(999999, 'x', null)).toBeUndefined();
+  });
+
+  it('authorizeIdTag : borne sans site → refusée, même pour un badge global valide', () => {
+    expect(db.authorizeIdTag('LOT2GLOBAL', null)).toMatchObject({
+      status: 'Blocked',
+      reason: 'chargepoint_no_site',
+    });
+    expect(db.authorizeIdTag('LOT2GLOBAL', siteA).status).toBe('Accepted');
+  });
+
+  it('authorizeIdTag : badge limité à un autre site → wrong_site, sans sa fiche', () => {
+    expect(db.authorizeIdTag('LOT2SITEB', siteA)).toEqual({
+      status: 'Blocked',
+      reason: 'wrong_site',
+      tag: null,
+    });
+    expect(db.authorizeIdTag('LOT2NOWHERE', siteA)).toMatchObject({
+      status: 'Invalid',
+      reason: 'unknown_tag',
+    });
+  });
+
+  it('authorizeIdTag : compte désactivé → badges suspendus', () => {
+    db.getDb().prepare("UPDATE users SET disabled_at = datetime('now') WHERE id = ?").run(worker);
+    expect(db.authorizeIdTag('LOT2GLOBAL', siteA)).toMatchObject({
+      status: 'Blocked',
+      reason: 'user_disabled',
+    });
+    db.getDb().prepare('UPDATE users SET disabled_at = NULL WHERE id = ?').run(worker);
+    expect(db.authorizeIdTag('LOT2GLOBAL', siteA).status).toBe('Accepted');
+  });
+
+  it('portée : un code est global OU limité à des sites, jamais les deux', () => {
+    // LOT2GLOBAL existe en global : impossible de l'ajouter sur un site, ni en global
+    expect(db.hasIdTagScopeConflict('LOT2GLOBAL', siteA)).toBe(true);
+    expect(db.hasIdTagScopeConflict('LOT2GLOBAL', null)).toBe(true);
+    // LOT2SITEB existe sur le site B : possible sur le site A, pas en global, pas deux fois sur B
+    expect(db.hasIdTagScopeConflict('LOT2SITEB', siteA)).toBe(false);
+    expect(db.hasIdTagScopeConflict('LOT2SITEB', null)).toBe(true);
+    expect(db.hasIdTagScopeConflict('LOT2SITEB', siteB)).toBe(true);
+    // la fiche elle-même n'entre pas en conflit avec elle-même
+    const own = db.getIdTagByTag('LOT2SITEB', siteB);
+    expect(db.hasIdTagScopeConflict('LOT2SITEB', siteB, own.id)).toBe(false);
+  });
+
+  it('conflits hérités (global + site) listés pour l’admin', () => {
+    db.createIdTag('LOT2DOUBLE', null, null, null);
+    db.createIdTag('LOT2DOUBLE', null, siteA, null);
+    expect(db.getIdTagScopeConflictCodes()).toContain('LOT2DOUBLE');
+    expect(db.getIdTagScopeConflictCodes()).not.toContain('LOT2SITEB');
+  });
+
+  it('usage : sessions comptées hors démarrages refusés, par portée', () => {
+    const global = db.getIdTagByTag('LOT2GLOBAL', null);
+    expect(db.countIdTagSessions(global)).toBe(0);
+    const tx = db.createTransaction(cpA, 1, 'LOT2GLOBAL', 0, '2026-05-01T10:00:00Z', 'rfid');
+    db.stopTransaction(cpA, tx.transaction_id, 1000, '2026-05-01T11:00:00Z', 'Local');
+    db.createTransaction(cpA, 2, 'LOT2GLOBAL', 0, '2026-05-01T10:00:00Z', 'rfid', { status: 'Rejected' });
+    expect(db.countIdTagSessions(global)).toBe(1);
+    // la fiche du site B n'a servi nulle part (session faite sur le site A)
+    expect(db.countIdTagSessions(db.getIdTagByTag('LOT2SITEB', siteB))).toBe(0);
+  });
+
+  it('getUserScope / getUsersWithSites : rôle et sites du titulaire', () => {
+    expect(db.getUserScope(worker)).toEqual({ role: 'user', site_ids: expect.arrayContaining([siteA, siteB]) });
+    expect(db.getUserScope(null)).toBeNull();
+    expect(db.getUserScope(999999)).toBeNull();
+    const onB = db.getUsersWithSites([siteB]);
+    expect(onB.map((u) => u.id)).toContain(worker);
+    expect(db.getUsersWithSites([])).toEqual([]);
+  });
+});
+
+// ── Lot 3 : sites, bornes et comptes (archivage, suppression conditionnelle, anonymisation) ──
+describe('database — sites, bornes et comptes (lot 3)', () => {
+  const START = '2026-06-01T08:00:00Z';
+  const STOP = '2026-06-01T09:00:00Z';
+  let site;
+  let cpUsed;
+  let cpEarly;
+  let cpFree;
+
+  beforeAll(() => {
+    site = db.createSite('Site lot3', null).id;
+    cpUsed = db.createChargepoint('CP-LOT3-USED', 'Utilisée', null, 1, site).id;
+    cpEarly = db.createChargepoint('CP-LOT3-EARLY', 'Archivée avant', null, 1, site).id;
+    cpFree = db.createChargepoint('CP-LOT3-FREE', 'Sans session', null, 1, site).id;
+    const tx = db.createTransaction(cpUsed, 1, 'LOT3TAG', 0, START, 'rfid');
+    db.stopTransaction(cpUsed, tx.transaction_id, 1500, STOP, 'Local');
+  });
+
+  it('sessions comptées par site (figé) et par borne, démarrages refusés exclus', () => {
+    db.createTransaction(cpUsed, 2, 'LOT3BAD', 0, START, 'rfid', { status: 'Rejected' });
+    expect(db.countSiteSessions(site)).toBe(1);
+    expect(db.countChargepointSessions(cpUsed)).toBe(1);
+    expect(db.countChargepointSessions(cpFree)).toBe(0);
+  });
+
+  it('transactions actives comptées sur une ou plusieurs bornes', () => {
+    expect(db.countActiveTransactions([cpUsed, cpFree])).toBe(0);
+    const tx = db.createTransaction(cpFree, 1, 'LOT3RUN', 0, START, 'rfid');
+    expect(db.countActiveTransactions(cpFree)).toBe(1);
+    expect(db.countActiveTransactions([])).toBe(0);
+    db.stopTransaction(cpFree, tx.transaction_id, 10, STOP, 'Local');
+    db.getDb().prepare('DELETE FROM transactions WHERE chargepoint_id = ?').run(cpFree);
+  });
+
+  it('archivage du site : ses bornes actives archivées avec lui, la restauration ne ramène que celles-là', () => {
+    db.setChargepointArchived(cpEarly, true);
+    const archived = db.archiveSite(site);
+    expect(archived.map((c) => c.identity).sort()).toEqual(['CP-LOT3-FREE', 'CP-LOT3-USED']);
+    expect(db.getSiteById(site).archived_at).toBeTruthy();
+    expect(db.getChargepointById(cpUsed).archived_at).toBe(db.getSiteById(site).archived_at);
+    // l'historique reste lisible
+    expect(db.getTransactions({ site_id: site }).length).toBe(1);
+
+    const restored = db.restoreSite(site);
+    expect(restored.map((c) => c.identity).sort()).toEqual(['CP-LOT3-FREE', 'CP-LOT3-USED']);
+    expect(db.getSiteById(site).archived_at).toBeNull();
+    expect(db.getChargepointById(cpUsed).archived_at).toBeNull();
+    // archivée séparément avant le site : reste archivée
+    expect(db.getChargepointById(cpEarly).archived_at).toBeTruthy();
+    expect(db.restoreSite(site)).toEqual([]);
+    db.setChargepointArchived(cpEarly, false);
+  });
+
+  it('borne archivée : absente des connecteurs du tableau de bord et du démarrage utilisateur', () => {
+    db.upsertConnector(cpEarly, 1, 'Available');
+    const user = db.createUser('lot3-start@test.com', 'Passw0rd!x', 'user', null).id;
+    db.setUserSites(user, [{ site_id: site, role: 'user', authorized: 1 }]);
+    const visible = () => db.getAvailableConnectorsForUser(user).some((c) => c.chargepoint_id === cpEarly);
+    expect(visible()).toBe(true);
+    db.setChargepointArchived(cpEarly, true);
+    expect(visible()).toBe(false);
+    db.setChargepointArchived(cpEarly, false);
+  });
+
+  it('updateChargepointByIdentity ne crée jamais de borne (pas de fantôme après suppression ou renommage)', () => {
+    expect(db.updateChargepointByIdentity('CP-LOT3-GHOST', { connected: 0 })).toBeUndefined();
+    expect(db.getChargepointByIdentity('CP-LOT3-GHOST')).toBeUndefined();
+    expect(db.updateChargepointByIdentity('CP-LOT3-FREE', { connected: 1 }).connected).toBe(1);
+  });
+
+  it('changement d’identité : les sessions suivent la borne (id interne)', () => {
+    db.updateChargepoint(cpUsed, { identity: 'CP-LOT3-NEW' });
+    expect(db.getChargepointByIdentity('CP-LOT3-USED')).toBeUndefined();
+    expect(db.getTransactions({ chargepoint_id: cpUsed })[0]).toMatchObject({ chargepoint_id: cpUsed, site_id: site });
+    expect(db.countChargepointSessions(db.getChargepointByIdentity('CP-LOT3-NEW').id)).toBe(1);
+  });
+
+  it('suppression d’un site : ses badges limités au site partent avec lui (jamais promus en badges globaux)', () => {
+    const tmp = db.createSite('Site lot3 vide', null).id;
+    db.createIdTag('LOT3LOCAL', null, tmp, null);
+    expect(db.countSiteSessions(tmp)).toBe(0);
+    db.deleteSite(tmp);
+    expect(db.getSiteById(tmp)).toBeUndefined();
+    expect(db.getIdTagByTag('LOT3LOCAL', null)).toBeUndefined();
+  });
+
+  describe('comptes', () => {
+    let boss;
+    let deputy;
+    let worker;
+
+    beforeAll(() => {
+      boss = db.createUser('lot3-boss@test.com', 'Passw0rd!x', 'user', 'Patron').id;
+      deputy = db.createUser('lot3-deputy@test.com', 'Passw0rd!x', 'user', 'Adjoint').id;
+      worker = db.createUser('Lot3-Worker@Test.com', 'Passw0rd!x', 'user', 'Ouvrier').id;
+      db.setUserSites(boss, [{ site_id: site, role: 'manager', authorized: 1 }]);
+      db.setUserSites(deputy, [{ site_id: site, role: 'user', authorized: 1 }]);
+      db.setUserSites(worker, [{ site_id: site, role: 'user', authorized: 1 }]);
+    });
+
+    it('e-mail insensible à la casse : même compte, doublon détecté', () => {
+      expect(db.getUserByEmail('lot3-worker@test.com').id).toBe(worker);
+      expect(db.isEmailTaken('LOT3-WORKER@test.com')).toBe(true);
+      expect(db.isEmailTaken('lot3-worker@test.com', worker)).toBe(false);
+      expect(db.isEmailTaken('lot3-nobody@test.com')).toBe(false);
+    });
+
+    it('dernier manager : seul manager actif du site, un manager désactivé ne compte pas', () => {
+      expect(db.getSolelyManagedSites(boss)).toEqual([{ site_id: site, site_name: 'Site lot3' }]);
+      db.setUserSites(deputy, [{ site_id: site, role: 'manager', authorized: 1 }]);
+      expect(db.getSolelyManagedSites(boss)).toEqual([]);
+      expect(db.countSiteManagers(site)).toBe(2);
+      db.setUserDisabled(deputy, true);
+      expect(db.countSiteManagers(site)).toBe(1);
+      expect(db.getSolelyManagedSites(boss)).toHaveLength(1);
+      // le compte désactivé n'est lui-même plus « dernier manager » de rien
+      expect(db.getSolelyManagedSites(deputy)).toEqual([]);
+      db.setUserDisabled(deputy, false);
+    });
+
+    it('désactivation réversible : date posée puis effacée, badges refusés entre-temps', () => {
+      db.createIdTag('LOT3WORKER', worker, null, null, null, 1, 'ISO14443', null, 'pro');
+      expect(db.setUserDisabled(worker, true).disabled_at).toBeTruthy();
+      expect(db.authorizeIdTag('LOT3WORKER', site).reason).toBe('user_disabled');
+      expect(db.setUserDisabled(worker, false).disabled_at).toBeNull();
+      expect(db.authorizeIdTag('LOT3WORKER', site).status).toBe('Accepted');
+    });
+
+    it('suppression = anonymisation : sessions gardées et renommées, badges désactivés et détachés', () => {
+      const tagId = db.getIdTagByTag('LOT3WORKER', null).id;
+      db.updateIdTag(tagId, { description: 'Badge de Jean Dupont' });
+      const tx = db.createTransaction(cpUsed, 1, 'LOT3WORKER', 0, START, 'rfid');
+      db.stopTransaction(cpUsed, tx.transaction_id, 3000, STOP, 'Local');
+      expect(db.getTransactions({ user_id: worker })[0].tag_username).toBe('Ouvrier');
+
+      db.deleteUser(worker, `Supprimé #${worker}`);
+
+      expect(db.getUserById(worker)).toBeUndefined();
+      expect(db.getUserSites(worker)).toEqual([]);
+      const sessions = db.getTransactions({ user_id: worker });
+      expect(sessions).toHaveLength(1);
+      expect(sessions[0]).toMatchObject({ tag_username: `Supprimé #${worker}`, tag_category: 'pro' });
+      const tag = db.getIdTagById(tagId);
+      expect(tag).toMatchObject({ active: 0, user_id: null, description: null, id_tag: 'LOT3WORKER' });
+      expect(db.authorizeIdTag('LOT3WORKER', site).status).not.toBe('Accepted');
+    });
+  });
+});
+
+// ── Lot 4 : tarifs datés, corrections de session et régularisations ──
+describe('database — tarifs datés, corrections et régularisations (lot 4)', () => {
+  let site;
+  let other;
+  let cp;
+  let paul;
+  let anne;
+  let outsider;
+  const flat = (price, from = null) => ({ valid_from: from, default_price_per_kwh: price, periods: [] });
+  const setTariff = (grids) => db.replaceSiteTariff(site, { currency: 'EUR', timezone: 'Europe/Paris', grids });
+  // Session de `kwh` kWh, de start à stop (UTC)
+  const session = (tag, start, stop, kwh) => {
+    const tx = db.createTransaction(cp, 1, tag, 0, start, 'rfid');
+    db.stopTransaction(cp, tx.transaction_id, kwh * 1000, stop, 'Local');
+    return db.getTransactionById(tx.id);
+  };
+
+  beforeAll(() => {
+    site = db.createSite('Site lot4', null).id;
+    other = db.createSite('Autre lot4', null).id;
+    cp = db.createChargepoint('CP-LOT4', 'Lot4', null, 1, site).id;
+    paul = db.createUser('lot4-paul@test.com', 'Passw0rd!x', 'user', 'Paul4').id;
+    anne = db.createUser('lot4-anne@test.com', 'Passw0rd!x', 'user', 'Anne4').id;
+    outsider = db.createUser('lot4-out@test.com', 'Passw0rd!x', 'user', 'Ext4').id;
+    db.setUserSites(paul, [{ site_id: site, role: 'user', authorized: 1 }]);
+    db.setUserSites(anne, [{ site_id: site, role: 'user', authorized: 1 }]);
+    db.setUserSites(outsider, [{ site_id: other, role: 'user', authorized: 1 }]);
+    db.createIdTag('L4PAULPRO', paul, null, null, null, 1, 'ISO14443', null, 'pro');
+    db.createIdTag('L4ANNEPRO', anne, null, null, null, 1, 'ISO14443', null, 'pro');
+    db.createIdTag('L4ANNEPER', anne, site, null, null, 1, 'ISO14443', null, 'perso');
+    db.createIdTag('L4OUTPRO', outsider, null, null, null, 1, 'ISO14443', null, 'pro');
+    db.createIdTag('L4OTHERSITE', null, other, null);
+    setTariff([flat(0.2)]);
+  });
+
+  it('getSiteTariff : grille « depuis l’origine » puis grilles datées ; forme historique conservée', () => {
+    setTariff([flat(0.2), flat(0.3, '2026-09-01')]);
+    const t = db.getSiteTariff(site);
+    expect(t.default_price_per_kwh).toBe(0.2);
+    expect(t.grids.map((g) => [g.valid_from, g.default_price_per_kwh])).toEqual([
+      [null, 0.2],
+      ['2026-09-01', 0.3],
+    ]);
+    // forme historique (sans grids) : l'origine est remplacée, les grilles datées restent
+    db.replaceSiteTariff(site, { currency: 'EUR', timezone: 'Europe/Paris', default_price_per_kwh: 0.25, periods: [] });
+    expect(db.getSiteTariff(site).grids.map((g) => g.default_price_per_kwh)).toEqual([0.25, 0.3]);
+    setTariff([flat(0.2)]);
+    expect(db.getSiteTariff(site).grids).toHaveLength(1);
+  });
+
+  it('clôture : le coût prend la grille en vigueur le jour de la session ; liste des sites', () => {
+    setTariff([flat(0.2), flat(0.3, '2026-09-01')]);
+    expect(session('L4PAULPRO', '2026-08-31T08:00:00Z', '2026-08-31T09:00:00Z', 10).cost).toBe(2);
+    expect(session('L4PAULPRO', '2026-09-01T08:00:00Z', '2026-09-01T09:00:00Z', 10).cost).toBe(3);
+    const listed = db.getAllSites().find((s) => s.id === site);
+    expect(listed).toHaveProperty('current_price_per_kwh');
+    setTariff([flat(0.2)]);
+  });
+
+  describe('tarif saisi en retard', () => {
+    let early;
+    let late;
+
+    beforeAll(() => {
+      db.getDb().prepare('DELETE FROM transactions WHERE chargepoint_id = ?').run(cp);
+      setTariff([flat(0.2)]);
+      early = session('L4PAULPRO', '2026-05-10T08:00:00Z', '2026-05-10T09:00:00Z', 10); // 2,00
+      late = session('L4ANNEPRO', '2026-06-10T08:00:00Z', '2026-06-10T09:00:00Z', 10); // 2,00
+    });
+
+    it('enregistrer le même tarif ne recalcule rien', () => {
+      expect(db.previewTariffChange(site, { currency: 'EUR', timezone: 'Europe/Paris', grids: [flat(0.2)] }).changes).toEqual([]);
+    });
+
+    it('une grille future ne touche aucune session passée', () => {
+      expect(db.previewTariffChange(site, { currency: 'EUR', timezone: 'Europe/Paris', grids: [flat(0.2), flat(0.5, '2099-01-01')] }).changes).toEqual([]);
+    });
+
+    it('aperçu : seules les sessions des jours dont la grille change, avec les totaux', () => {
+      const p = db.previewTariffChange(site, { currency: 'EUR', timezone: 'Europe/Paris', grids: [flat(0.2), flat(0.25, '2026-06-01')] });
+      expect(p.changes.map((c) => c.id)).toEqual([late.id]);
+      expect(p.changes[0]).toMatchObject({ old_cost: 2, new_cost: 2.5, user_name: 'Anne4', tag_category: 'pro' });
+      expect(p.totals).toEqual([{ currency: 'EUR', old_cost: 2, new_cost: 2.5, delta: 0.5 }]);
+      // rien n'est encore enregistré
+      expect(db.getTransactionById(late.id).cost).toBe(2);
+    });
+
+    it('confirmation : sessions recalculées et chaque écart journalisé', () => {
+      const r = db.applyTariffChange(
+        site,
+        { currency: 'EUR', timezone: 'Europe/Paris', grids: [flat(0.2), flat(0.25, '2026-06-01')] },
+        { authorId: paul, authorName: 'Paul4' }
+      );
+      expect(r.recalculated).toBe(1);
+      expect(db.getTransactionById(late.id).cost).toBe(2.5);
+      expect(db.getTransactionById(early.id).cost).toBe(2);
+      const [c] = db.getTransactionCorrections(late.id);
+      expect(c).toMatchObject({ kind: 'tariff', old_cost: 2, new_cost: 2.5, new_currency: 'EUR', author_name: 'Paul4', energy_wh: 10000 });
+      expect(db.getTransactions({ chargepoint_id: cp }).find((t) => t.id === late.id).corrections_count).toBe(1);
+    });
+
+    it('relevés purgés : le recalcul repart du détail du coût figé', () => {
+      db.getDb().prepare('DELETE FROM transactions_values WHERE chargepoint_id = ?').run(cp);
+      const p = db.previewTariffChange(site, { currency: 'EUR', timezone: 'Europe/Paris', grids: [flat(0.2), flat(0.3, '2026-06-01')] });
+      expect(p.changes).toHaveLength(1);
+      expect(p.changes[0].new_cost).toBe(3);
+    });
+  });
+
+  describe('correction du badge et régularisations', () => {
+    let tx;
+
+    beforeAll(() => {
+      db.getDb().prepare('DELETE FROM transactions WHERE chargepoint_id = ?').run(cp);
+      setTariff([flat(0.2)]);
+      // badge de Paul prêté à Anne, le 10 mai
+      tx = session('L4PAULPRO', '2026-05-10T08:00:00Z', '2026-05-10T09:00:00Z', 10);
+    });
+
+    it('badges proposés : ceux du site et les badges globaux des salariés du site', () => {
+      const codes = db.getBadgeCorrectionCandidates(site).map((t) => t.id_tag);
+      expect(codes).toEqual(expect.arrayContaining(['L4PAULPRO', 'L4ANNEPRO', 'L4ANNEPER']));
+      expect(codes).not.toContain('L4OUTPRO');
+      expect(codes).not.toContain('L4OTHERSITE');
+    });
+
+    it('le salarié et la catégorie suivent le badge, coût et index inchangés, badge présenté tracé', () => {
+      const tag = db.getBadgeCorrectionCandidates(site).find((t) => t.id_tag === 'L4ANNEPER');
+      const updated = db.correctTransactionBadge(tx.id, tag, { authorId: paul, authorName: 'Paul4', reason: 'badge prêté' });
+      expect(updated).toMatchObject({ id_tag: 'L4ANNEPER', user_id: anne, user_name: 'Anne4', tag_category: 'perso', cost: 2, meter_stop: 10000 });
+      expect(db.getTransactionCorrections(tx.id)[0]).toMatchObject({
+        kind: 'badge',
+        reason: 'badge prêté',
+        old_id_tag: 'L4PAULPRO',
+        old_user_id: paul,
+        old_category: 'pro',
+        new_category: 'perso',
+        old_cost: 2,
+        new_cost: 2,
+      });
+    });
+
+    it('régularisation : correction saisie pendant la période sur une session antérieure', () => {
+      db.getDb().prepare("UPDATE transaction_corrections SET created_at = '2026-06-15T10:00:00.000Z' WHERE transaction_id = ?").run(tx.id);
+      // juin : la session de mai, déjà exportée comme pro de Paul, sort du pro de Paul
+      const june = db.getReimbursementAdjustments({ category: 'pro', site_id: site, from: '2026-06-01', to: '2026-06-30' });
+      expect(june).toEqual([expect.objectContaining({ kind: 'badge', user_id: paul, user_name: 'Paul4', energy_kwh: -10, cost: -2, currency: 'EUR' })]);
+      // côté perso : ajoutée à Anne
+      const perso = db.getReimbursementAdjustments({ category: 'perso', site_id: site, from: '2026-06-01', to: '2026-06-30' });
+      expect(perso).toEqual([expect.objectContaining({ user_id: anne, energy_kwh: 10, cost: 2 })]);
+      // mai : la session est dans la période, déjà corrigée dans la section principale
+      expect(db.getReimbursementAdjustments({ category: 'pro', site_id: site, from: '2026-05-01', to: '2026-05-31' })).toEqual([]);
+      // juillet : correction hors période ; sans date de début : pas de section
+      expect(db.getReimbursementAdjustments({ category: 'pro', site_id: site, from: '2026-07-01' })).toEqual([]);
+      expect(db.getReimbursementAdjustments({ category: 'pro', site_id: site })).toEqual([]);
+      // autre site : rien
+      expect(db.getReimbursementAdjustments({ category: 'pro', site_ids: [other], from: '2026-06-01' })).toEqual([]);
+    });
+
+    it('régularisation tarifaire : écart de montant au salarié de la session', () => {
+      db.applyTariffChange(site, { currency: 'EUR', timezone: 'Europe/Paris', grids: [flat(0.2), flat(0.3, '2026-05-01')] }, {});
+      db.getDb().prepare("UPDATE transaction_corrections SET created_at = '2026-06-20T10:00:00.000Z' WHERE transaction_id = ? AND kind = 'tariff'").run(tx.id);
+      const perso = db.getReimbursementAdjustments({ category: 'perso', site_id: site, from: '2026-06-01', to: '2026-06-30' });
+      expect(perso).toEqual(
+        expect.arrayContaining([expect.objectContaining({ kind: 'tariff', user_id: anne, energy_kwh: 0, cost: 1 })])
+      );
+    });
+
+    it('suppression d’un compte : noms du journal anonymisés aussi', () => {
+      const tmp = db.createUser('lot4-tmp@test.com', 'Passw0rd!x', 'user', 'Temporaire').id;
+      db.setUserSites(tmp, [{ site_id: site, role: 'user', authorized: 1 }]);
+      const tag = db.createIdTag('L4TMP', tmp, site, null, null, 1, 'ISO14443', null, 'pro');
+      const t2 = session('L4PAULPRO', '2026-05-11T08:00:00Z', '2026-05-11T09:00:00Z', 1);
+      db.correctTransactionBadge(t2.id, db.getIdTagById(tag.id), { authorId: tmp, authorName: 'Temporaire', reason: 'test' });
+      db.deleteUser(tmp, `Supprimé #${tmp}`);
+      const [c] = db.getTransactionCorrections(t2.id);
+      expect(c.new_user_name).toBe(`Supprimé #${tmp}`);
+      expect(c.author_name).toBe(`Supprimé #${tmp}`);
+    });
+  });
+});
+
+// ── Transactions : recherche par connecteur (multi-EVSE 2.0.1) et rattachement tardif du badge ──
+describe('database — transactions multi-EVSE et badge tardif', () => {
+  let cpId;
+  const START = '2026-06-01T10:00:00Z';
+
+  beforeAll(() => {
+    db.upsertChargepoint('CP-MULTI-EVSE', { cpstatus: 'Available', connected: 0 });
+    cpId = db.getChargepointByIdentity('CP-MULTI-EVSE').id;
+    // Deux EVSE ayant chacun un connecteur numéroté 1 (numérotation par EVSE, cas standard 2.0.1)
+    db.upsertConnector(cpId, 1, 'Available', 'NoError', null, null, null, 1, 'Available');
+    db.upsertConnector(cpId, 1, 'Available', 'NoError', null, null, null, 2, 'Available');
+  });
+
+  it('getActiveTransactionByConnector sans evseId : comportement historique (par connecteur)', () => {
+    const tx = db.createTransaction(cpId, 1, 'TAG-LEGACY', 0, START, 'rfid', {
+      transactionId: 'TX-LEG-1',
+      evse_id: 1,
+    });
+    expect(db.getActiveTransactionByConnector(cpId, 1).transaction_id).toBe(tx.transaction_id);
+    db.stopTransaction(cpId, 'TX-LEG-1', 0, START, 'Local');
+  });
+
+  it('getActiveTransactionByConnector avec evseId : ne confond pas deux EVSE', () => {
+    db.createTransaction(cpId, 1, 'TAG-E1', 0, START, 'rfid', { transactionId: 'TX-E1', evse_id: 1 });
+    db.createTransaction(cpId, 1, 'TAG-E2', 0, START, 'rfid', { transactionId: 'TX-E2', evse_id: 2 });
+    expect(db.getActiveTransactionByConnector(cpId, 1, 1).transaction_id).toBe('TX-E1');
+    expect(db.getActiveTransactionByConnector(cpId, 1, 2).transaction_id).toBe('TX-E2');
+    db.stopTransaction(cpId, 'TX-E1', 0, START, 'Local');
+    expect(db.getActiveTransactionByConnector(cpId, 1, 1)).toBeUndefined();
+    expect(db.getActiveTransactionByConnector(cpId, 1, 2).transaction_id).toBe('TX-E2');
+  });
+
+  it('getAllConnectorsGrouped : la transaction d\'un EVSE ne s\'affiche pas sur le connecteur 1 de l\'autre', () => {
+    const rows = db.getAllConnectorsGrouped(null).filter((r) => r.chargepoint_id === cpId);
+    const evse1 = rows.find((r) => r.evse_id === 1);
+    const evse2 = rows.find((r) => r.evse_id === 2);
+    expect(evse1.active_transaction_id).toBeNull();
+    expect(evse2.active_transaction_id).toBe('TX-E2');
+    db.stopTransaction(cpId, 'TX-E2', 0, START, 'Local');
+  });
+
+  it('setTransactionIdTag rattache le badge à une transaction démarrée sans identification', () => {
+    db.createTransaction(cpId, 1, '', 0, START, 'local', {
+      transactionId: 'TX-NOTAG',
+      evse_id: 1,
+      id_token_type: 'ISO14443',
+    });
+    expect(db.setTransactionIdTag(cpId, 'TX-NOTAG', 'TAG-LATE', 'KeyCode')).toBe(1);
+    const row = db.getTransactionByTransactionId(cpId, 'TX-NOTAG');
+    expect(row.id_tag).toBe('TAG-LATE');
+    expect(row.id_token_type).toBe('KeyCode');
+  });
+
+  it('setTransactionIdTag fige le titulaire et la catégorie du badge présenté', () => {
+    const owner = db.createUser('late-badge@test.com', 'Passw0rd!x', 'user', 'Tardif').id;
+    db.createIdTag('TAG-LATE-PRO', owner, null, null, null, 1, 'ISO14443', null, 'pro');
+    db.createTransaction(cpId, 1, '', 0, START, 'local', {
+      transactionId: 'TX-LATE-PRO',
+      evse_id: 2,
+    });
+    expect(db.getTransactionByTransactionId(cpId, 'TX-LATE-PRO')).toMatchObject({
+      user_id: null,
+      tag_category: null,
+    });
+    expect(db.setTransactionIdTag(cpId, 'TX-LATE-PRO', 'TAG-LATE-PRO')).toBe(1);
+    expect(db.getTransactionByTransactionId(cpId, 'TX-LATE-PRO')).toMatchObject({
+      user_id: owner,
+      user_name: 'Tardif',
+      tag_category: 'pro',
+    });
+    db.stopTransaction(cpId, 'TX-LATE-PRO', 0, START, 'Local');
+  });
+
+  it('setTransactionIdTag : une session ouverte au branchement prend la source du badge', () => {
+    db.createTransaction(cpId, 1, '', 0, START, 'local', { transactionId: 'TX-SRC-L', evse_id: 2 });
+    db.createTransaction(cpId, 2, '', 0, START, 'web', { transactionId: 'TX-SRC-W', evse_id: 2 });
+    db.createTransaction(cpId, 3, '', 0, START, 'local', { transactionId: 'TX-SRC-N', evse_id: 2 });
+    expect(db.setTransactionIdTag(cpId, 'TX-SRC-L', 'TAG-S1', null, 'rfid')).toBe(1);
+    expect(db.setTransactionIdTag(cpId, 'TX-SRC-W', 'TAG-S2', null, 'rfid')).toBe(1);
+    expect(db.setTransactionIdTag(cpId, 'TX-SRC-N', 'TAG-S3', null)).toBe(1);
+    expect(db.getTransactionByTransactionId(cpId, 'TX-SRC-L').start_source).toBe('rfid');
+    expect(db.getTransactionByTransactionId(cpId, 'TX-SRC-W').start_source).toBe('web');
+    expect(db.getTransactionByTransactionId(cpId, 'TX-SRC-N').start_source).toBe('local');
+    for (const id of ['TX-SRC-L', 'TX-SRC-W', 'TX-SRC-N']) db.stopTransaction(cpId, id, 0, START, 'Local');
+  });
+
+  it('setTransactionIdTag ne remplace jamais un badge déjà enregistré ni une transaction clôturée', () => {
+    expect(db.setTransactionIdTag(cpId, 'TX-NOTAG', 'AUTRE', null)).toBe(0);
+    expect(db.getTransactionByTransactionId(cpId, 'TX-NOTAG').id_tag).toBe('TAG-LATE');
+    db.stopTransaction(cpId, 'TX-NOTAG', 0, START, 'Local');
+    db.createTransaction(cpId, 1, null, 0, START, 'local', { transactionId: 'TX-NULLTAG', evse_id: 1 });
+    db.stopTransaction(cpId, 'TX-NULLTAG', 0, START, 'Local');
+    expect(db.setTransactionIdTag(cpId, 'TX-NULLTAG', 'TAG-X', null)).toBe(0);
+  });
+});
+
+// ── Lot D : transactions identifiées par borne, clôture serveur corrigeable, refus ──
+describe('database — lot D (H1 / H4 / M7)', () => {
+  const START = '2026-03-01T10:00:00Z';
+  const STOP = '2026-03-01T11:00:00Z';
+  let siteId;
+  let cpA;
+  let cpB;
+
+  beforeAll(() => {
+    siteId = db.createSite('Lot D Site', null).id;
+    db.replaceSiteTariff(siteId, {
+      currency: 'EUR',
+      timezone: 'UTC',
+      default_price_per_kwh: 0.2,
+      periods: [],
+    });
+    cpA = db.createChargepoint('CP-LOTD-A', 'A', null, 1, siteId).id;
+    cpB = db.createChargepoint('CP-LOTD-B', 'B', null, 1, siteId).id;
+  });
+
+  describe('H1 — même transaction_id sur deux bornes', () => {
+    beforeAll(() => {
+      db.createTransaction(cpA, 1, 'TAG-A', 1000, START, 'rfid', { transactionId: 'SAME-1' });
+      db.createTransaction(cpB, 1, 'TAG-B', 5000, START, 'rfid', { transactionId: 'SAME-1' });
+    });
+
+    it('les deux transactions coexistent (unicité par borne)', () => {
+      expect(db.getTransactionByTransactionId(cpA, 'SAME-1').id_tag).toBe('TAG-A');
+      expect(db.getTransactionByTransactionId(cpB, 'SAME-1').id_tag).toBe('TAG-B');
+    });
+
+    it('un doublon sur la même borne reste interdit', () => {
+      expect(() =>
+        db.createTransaction(cpA, 1, 'TAG-A', 1000, START, 'rfid', { transactionId: 'SAME-1' })
+      ).toThrow(/UNIQUE/);
+    });
+
+    it("les relevés et la mise à jour d'énergie d'une borne ne touchent pas l'autre", () => {
+      db.updateTransactionPowerEnergy(cpA, 'SAME-1', 3000, 1500);
+      db.upsertTransactionValues(cpA, 'SAME-1', { energieEntry: { x: 1, energy: 500 } });
+      expect(db.getTransactionByTransactionId(cpA, 'SAME-1').energy).toBe(500);
+      expect(db.getTransactionByTransactionId(cpB, 'SAME-1').energy).toBeNull();
+      expect(db.getTransactionValues(cpA, 'SAME-1')).toBeDefined();
+      expect(db.getTransactionValues(cpB, 'SAME-1')).toBeUndefined();
+    });
+
+    it("l'arrêt d'une borne ne clôt pas la transaction de l'autre", () => {
+      const res = db.stopTransaction(cpA, 'SAME-1', 3000, STOP, 'Local');
+      expect(res.closed).toBe(true);
+      expect(res.tx.chargepoint_id).toBe(cpA);
+      expect(res.tx.status).toBe('Completed');
+      expect(db.getTransactionByTransactionId(cpB, 'SAME-1').status).toBe('Active');
+    });
+
+    it('getTransactionFullById renvoie la bonne transaction', () => {
+      const rowB = db.getTransactionByTransactionId(cpB, 'SAME-1');
+      const full = db.getTransactionFullById(rowB.id);
+      expect(full.chargepoint_identity).toBe('CP-LOTD-B');
+      expect(full.id_tag).toBe('TAG-B');
+    });
+  });
+
+  describe('stopTransaction — closed / closed_by', () => {
+    it('closed=true à la première clôture, false ensuite (retransmission)', () => {
+      db.createTransaction(cpA, 1, 'TAG-A', 0, START, 'rfid', { transactionId: 'CLOSE-1' });
+      const first = db.stopTransaction(cpA, 'CLOSE-1', 1000, STOP, 'Local');
+      expect(first.closed).toBe(true);
+      expect(first.tx.closed_by).toBe('station');
+      const again = db.stopTransaction(cpA, 'CLOSE-1', 9999, STOP, 'Local');
+      expect(again.closed).toBe(false);
+      expect(again.tx.meter_stop).toBe(1000);
+    });
+
+    it('closed_by = server pour une clôture heuristique du serveur', () => {
+      db.createTransaction(cpA, 1, 'TAG-A', 0, START, 'rfid', { transactionId: 'CLOSE-SRV' });
+      const res = db.stopTransaction(cpA, 'CLOSE-SRV', 0, STOP, 'EVDisconnected', 'server');
+      expect(res.tx.closed_by).toBe('server');
+    });
+  });
+
+  describe("H4 — correction par l'arrêt réel", () => {
+    it("corrige compteur, heure, raison et coût d'une transaction close par le serveur", () => {
+      db.createTransaction(cpA, 1, 'TAG-A', 10000, START, 'rfid', { transactionId: 'H4-1' });
+      // Estimation du serveur : 2 kWh (dernier relevé connu)
+      db.stopTransaction(cpA, 'H4-1', 12000, '2026-03-01T10:30:00Z', 'EVDisconnected', 'server');
+      expect(db.getTransactionByTransactionId(cpA, 'H4-1').cost).toBe(0.4);
+
+      const corrected = db.correctServerClosedTransaction(cpA, 'H4-1', 15000, STOP, 'Local');
+      expect(corrected.meter_stop).toBe(15000);
+      expect(corrected.stop_time).toBe(STOP);
+      expect(corrected.stop_reason).toBe('Local');
+      expect(corrected.closed_by).toBe('station');
+      expect(corrected.status).toBe('Completed');
+      expect(corrected.cost).toBe(1); // 5 kWh × 0,20
+    });
+
+    it('une seconde correction est impossible (closed_by = station)', () => {
+      expect(db.correctServerClosedTransaction(cpA, 'H4-1', 20000, STOP, 'Local')).toBeNull();
+      expect(db.getTransactionByTransactionId(cpA, 'H4-1').meter_stop).toBe(15000);
+    });
+
+    it('ne corrige jamais une transaction close par la borne', () => {
+      db.createTransaction(cpA, 1, 'TAG-A', 0, START, 'rfid', { transactionId: 'H4-STATION' });
+      db.stopTransaction(cpA, 'H4-STATION', 1000, STOP, 'Local');
+      expect(db.correctServerClosedTransaction(cpA, 'H4-STATION', 5000, STOP, 'Local')).toBeNull();
+    });
+
+    it("un compteur d'arrêt incohérent (≤ compteur de départ) garde l'estimation du serveur", () => {
+      db.createTransaction(cpA, 1, 'TAG-A', 10000, START, 'rfid', { transactionId: 'H4-BAD' });
+      db.stopTransaction(cpA, 'H4-BAD', 11000, START, 'Other', 'server');
+      const corrected = db.correctServerClosedTransaction(cpA, 'H4-BAD', 0, STOP, 'PowerLoss');
+      expect(corrected.meter_stop).toBe(11000);
+      expect(corrected.stop_time).toBe(STOP);
+      expect(corrected.stop_reason).toBe('PowerLoss');
+    });
+
+    it('resetStateOnStartup laisse la session active : rien à corriger, l’arrêt réel la clôt', () => {
+      db.createTransaction(cpA, 1, 'TAG-A', 0, START, 'rfid', { transactionId: 'H4-RESTART' });
+      db.resetStateOnStartup();
+      const tx = db.getTransactionByTransactionId(cpA, 'H4-RESTART');
+      expect(tx.status).toBe('Active');
+      expect(tx.closed_by).toBeNull();
+      expect(db.correctServerClosedTransaction(cpA, 'H4-RESTART', 2500, STOP, 'Local')).toBeNull();
+      const { closed, tx: stopped } = db.stopTransaction(cpA, 'H4-RESTART', 2500, STOP, 'Local');
+      expect(closed).toBe(true);
+      expect(stopped.closed_by).toBe('station');
+    });
+  });
+
+  describe('closeTransactionManually — clôture manuelle (admin/manager)', () => {
+    it('clôt une transaction active avec le dernier relevé connu (closed_by = server)', () => {
+      const tx = db.createTransaction(cpA, 1, 'TAG-A', 10000, START, 'rfid', {
+        transactionId: 'MAN-1',
+      });
+      db.updateTransactionPowerEnergy(cpA, 'MAN-1', 7000, 15000); // energy = 5000 Wh
+      const { closed, tx: done } = db.closeTransactionManually(tx.id);
+      expect(closed).toBe(true);
+      expect(done.status).toBe('Completed');
+      expect(done.closed_by).toBe('server');
+      expect(done.stop_reason).toBe('Other');
+      expect(done.stop_time).not.toBeNull();
+      expect(done.meter_stop).toBe(15000);
+      expect(done.cost).toBe(1); // 5 kWh × 0,20
+    });
+
+    it("l'arrêt réel envoyé ensuite par la borne corrige la session", () => {
+      const corrected = db.correctServerClosedTransaction(cpA, 'MAN-1', 20000, STOP, 'Local');
+      expect(corrected.closed_by).toBe('station');
+      expect(corrected.meter_stop).toBe(20000);
+      expect(corrected.cost).toBe(2); // 10 kWh × 0,20
+    });
+
+    it('sans relevé, meter_stop = meter_start', () => {
+      const tx = db.createTransaction(cpA, 1, 'TAG-A', 3000, START, 'rfid', {
+        transactionId: 'MAN-2',
+      });
+      expect(db.closeTransactionManually(tx.id).tx.meter_stop).toBe(3000);
+    });
+
+    it('refuse une transaction déjà close ou inconnue (closed = false)', () => {
+      const tx = db.getTransactionByTransactionId(cpA, 'MAN-1');
+      const again = db.closeTransactionManually(tx.id);
+      expect(again.closed).toBe(false);
+      expect(again.tx.meter_stop).toBe(20000);
+      expect(db.closeTransactionManually(999999)).toEqual({ tx: undefined, closed: false });
+    });
+
+    it('getTransactionFullById expose le site de la borne', () => {
+      const tx = db.getTransactionByTransactionId(cpA, 'MAN-1');
+      expect(db.getTransactionFullById(tx.id).chargepoint_site_id).toBe(siteId);
+    });
+  });
+
+  describe('M7 — transactions refusées', () => {
+    let rejected;
+
+    beforeAll(() => {
+      rejected = db.createTransaction(cpB, 2, 'BAD-TAG', 100, START, 'rfid', {
+        transactionId: 'REJ-1',
+        charging_state: 'Charging',
+        status: 'Rejected',
+      });
+    });
+
+    it('est créée au statut Rejected, sans état de charge', () => {
+      expect(rejected.status).toBe('Rejected');
+      expect(rejected.charging_state).toBeNull();
+    });
+
+    it("n'est jamais une transaction active du connecteur", () => {
+      expect(db.getActiveTransactionByConnector(cpB, 2)).toBeUndefined();
+    });
+
+    it("son arrêt garde le compteur, reste Rejected et n'est jamais facturé", () => {
+      db.stopTransaction(cpB, 'REJ-1', 600, STOP, 'Local'); // sans effet : pas Active
+      const row = db.stopRejectedTransaction(cpB, 'REJ-1', 600, STOP, 'DeAuthorized');
+      expect(row.status).toBe('Rejected');
+      expect(row.meter_stop).toBe(600);
+      expect(row.stop_reason).toBe('DeAuthorized');
+      expect(row.cost).toBeNull();
+      // Un second arrêt (retransmission) n'écrase rien
+      expect(db.stopRejectedTransaction(cpB, 'REJ-1', 999, STOP, 'Local')).toBeNull();
+    });
+
+    it('absente des listes, totaux et exports par défaut ; visible en filtrant status=Rejected', () => {
+      const all = db.getTransactions({ chargepoint_id: cpB });
+      expect(all.find((t) => t.transaction_id === 'REJ-1')).toBeUndefined();
+      const paged = db.getTransactions({ chargepoint_id: cpB, limit: 50, offset: 0 });
+      expect(paged.data.find((t) => t.transaction_id === 'REJ-1')).toBeUndefined();
+      const only = db.getTransactions({ chargepoint_id: cpB, status: 'Rejected' });
+      expect(only.map((t) => t.transaction_id)).toEqual(['REJ-1']);
+    });
+  });
+});
+
+describe("database — dictionnaire des codes d'erreur fournisseur", () => {
+  let cpModelA; // ACME / Model-A
+  let cpModelB; // ACME / Model-B
+  let cpOther; // Other / Model-A
+  let cp201; // ACME / Model-A en 2.0.1
+
+  beforeAll(() => {
+    cpModelA = db.upsertChargepoint('VEC-A', { vendor: 'ACME', model: 'Model-A', cpname: 'Borne A' }).id;
+    cpModelB = db.upsertChargepoint('VEC-B', { vendor: ' acme ', model: 'Model-B', cpname: 'Borne B' }).id;
+    cpOther = db.upsertChargepoint('VEC-O', { vendor: 'Other', model: 'Model-A' }).id;
+    cp201 = db.upsertChargepoint('VEC-201', { vendor: 'ACME', model: 'model-a' }).id;
+    db.createVendorErrorCode({ vendor: 'ACME', model: '', code: '00c313', label: 'Tous modèles' });
+    db.createVendorErrorCode({ vendor: 'ACME', model: 'Model-A', code: '00C313', label: 'Modèle A', details: 'Détail A' });
+    db.createVendorErrorCode({ vendor: 'ACME', model: 'Model-A', code: 'T1', label: 'Tech 2.0.1' });
+  });
+
+  const decoded = (cpId) =>
+    db.getErrorEvents({ chargepoint_id: cpId }).map((e) => [e.vendor_code, e.vendor_code_label]);
+
+  it('createVendorErrorCode normalise le code (majuscules) et refuse un doublon (insensible à la casse)', () => {
+    const all = db.getVendorErrorCodes('acme', '');
+    expect(all).toHaveLength(1);
+    expect(all[0]).toMatchObject({ vendor: 'ACME', model: '', code: '00C313', details: null });
+    expect(() =>
+      db.createVendorErrorCode({ vendor: 'Acme', model: 'MODEL-A', code: '00c313', label: 'x' })
+    ).toThrow(expect.objectContaining({ code: 'SQLITE_CONSTRAINT_UNIQUE' }));
+  });
+
+  it('décodage : modèle exact avant « tous les modèles », casse et espaces ignorés', () => {
+    db.insertErrorEvent(cpModelA, 'status_error', { status: 'Faulted', vendor_error_code: '00c313 ' });
+    db.insertErrorEvent(cpModelB, 'status_error', { status: 'Faulted', vendor_error_code: '00C313' });
+    db.insertErrorEvent(cpOther, 'status_error', { status: 'Faulted', vendor_error_code: '00C313' });
+    db.insertErrorEvent(cpModelA, 'status_error', { status: 'Charging', vendor_error_code: 'UNKNOWN' });
+    expect(decoded(cpModelA)).toEqual([
+      ['UNKNOWN', null],
+      ['00c313', 'Modèle A'],
+    ]);
+    // Model-B n'a pas le code : entrée « tous les modèles » du fabricant
+    expect(decoded(cpModelB)).toEqual([['00C313', 'Tous modèles']]);
+    // Autre fabricant : pas de décodage, même modèle et même code
+    expect(decoded(cpOther)).toEqual([['00C313', null]]);
+  });
+
+  it('décodage 2.0.1 : le techCode (error_code) sert de code fournisseur, pas en 1.6', () => {
+    const id = db.insertErrorEvent(cp201, 'status_error', {
+      ocpp_version: '2.0.1',
+      evse_id: 1,
+      error_code: 't1',
+    });
+    db.insertErrorEvent(cpModelA, 'status_error', { status: 'Faulted', error_code: 'T1' });
+    expect(decoded(cp201)).toEqual([['t1', 'Tech 2.0.1']]);
+    expect(decoded(cpModelA)[0]).toEqual([null, null]);
+    expect(db.getErrorEventById(Number(id))).toMatchObject({ vendor_code_label: 'Tech 2.0.1' });
+  });
+
+  it('getErrorEvents renvoie fabricant et modèle de la borne ; détails du code', () => {
+    const e = db.getErrorEvents({ chargepoint_id: cpModelA }).find((x) => x.vendor_code === '00c313');
+    expect(e).toMatchObject({
+      chargepoint_vendor: 'ACME',
+      chargepoint_model: 'Model-A',
+      vendor_code_details: 'Détail A',
+    });
+  });
+
+  it('lookupVendorErrorCode : même règle que le décodage des alertes', () => {
+    expect(db.lookupVendorErrorCode('ACME', 'Model-A', '00c313').label).toBe('Modèle A');
+    expect(db.lookupVendorErrorCode(' acme ', 'Model-Z', '00C313').label).toBe('Tous modèles');
+    expect(db.lookupVendorErrorCode('Other', 'Model-A', '00C313')).toBeNull();
+    expect(db.lookupVendorErrorCode('ACME', 'Model-A', '')).toBeNull();
+    expect(db.lookupVendorErrorCode(null, null, '00C313')).toBeNull();
+  });
+
+  it('importVendorErrorCodes : fusion (ajout + mise à jour) puis remplacement', () => {
+    const merge = db.importVendorErrorCodes('ACME', 'Model-A', [
+      { code: '00c313', label: 'Modèle A v2', details: null },
+      { code: 'N1', label: 'Nouveau', details: 'd' },
+    ]);
+    expect(merge).toEqual({ added: 1, updated: 1, deleted: 0 });
+    expect(db.getVendorErrorCodes('ACME', 'Model-A').map((c) => [c.code, c.label])).toEqual([
+      ['00C313', 'Modèle A v2'],
+      ['N1', 'Nouveau'],
+      ['T1', 'Tech 2.0.1'],
+    ]);
+    const replace = db.importVendorErrorCodes('ACME', 'Model-A', [{ code: 'R1', label: 'Seul' }], 'replace');
+    expect(replace).toEqual({ added: 1, updated: 0, deleted: 3 });
+    expect(db.getVendorErrorCodes('ACME', 'Model-A').map((c) => c.code)).toEqual(['R1']);
+    // Les autres couples ne sont pas touchés
+    expect(db.getVendorErrorCodes('ACME', '')).toHaveLength(1);
+  });
+
+  it('update / delete', () => {
+    const [r1] = db.getVendorErrorCodes('ACME', 'Model-A');
+    const up = db.updateVendorErrorCode(r1.id, { code: 'r2', label: 'Renommé', details: '  ' });
+    expect(up).toMatchObject({ code: 'R2', label: 'Renommé', details: null });
+    expect(db.deleteVendorErrorCode(r1.id)).toBe(1);
+    expect(db.getVendorErrorCodeById(r1.id)).toBeUndefined();
+  });
+
+  it('getVendorErrorCodeModels : couples des bornes et du dictionnaire, bornes du fabricant pour « tous les modèles »', () => {
+    const models = db.getVendorErrorCodeModels();
+    const find = (v, m) =>
+      models.find((c) => c.vendor.toLowerCase() === v.toLowerCase() && c.model.toLowerCase() === m.toLowerCase());
+    expect(find('ACME', '')).toMatchObject({ codes: 1 });
+    expect(find('ACME', '').chargepoints.map((c) => c.name).sort()).toEqual(['Borne A', 'Borne B', 'VEC-201']);
+    // Model-A et model-a : un seul couple (casse ignorée)
+    expect(models.filter((c) => c.vendor.toLowerCase() === 'acme' && c.model.toLowerCase() === 'model-a')).toHaveLength(1);
+    expect(find('ACME', 'Model-A').chargepoints).toHaveLength(2);
+    expect(find('ACME', 'Model-B')).toMatchObject({ codes: 0, chargepoints: [{ id: cpModelB, name: 'Borne B' }] });
+    expect(find('Other', 'Model-A')).toMatchObject({ codes: 0 });
   });
 });

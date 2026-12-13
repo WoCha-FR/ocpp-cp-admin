@@ -13,6 +13,21 @@ describe('notificationTemplates — format', () => {
     expect(result).toHaveProperty('corps');
   });
 
+  it('server_started sans problème de secret : corps standard seulement', () => {
+    const result = format('server_started', { sessionSecretIssue: null }, 'en');
+    expect(result.corps).toBe('[notifications.server_started.body]');
+  });
+
+  it.each(['empty', 'placeholder', 'too_short'])(
+    'server_started avec secret de session %s : avertissement ajouté au corps',
+    (code) => {
+      const result = format('server_started', { sessionSecretIssue: code }, 'en');
+      expect(result.corps).toBe(
+        `[notifications.server_started.body]\n[notifications.server_started.sessionSecret_${code}]`
+      );
+    }
+  );
+
   it('server_stopping includes signal', () => {
     const result = format('server_stopping', { signal: 'SIGTERM' }, 'en');
     expect(result.titre).toContain('notifications.server_stopping.title');
@@ -45,6 +60,43 @@ describe('notificationTemplates — format', () => {
     }, 'en');
     expect(result.corps).toContain('notifications.connector_error.status');
     expect(result.corps).toContain('notifications.connector_error.error_code');
+    expect(result.corps).not.toContain('vendor_error_code');
+  });
+
+  it('connector_error ajoute le code fournisseur quand il est fourni', () => {
+    const result = format('connector_error', {
+      cp_name: 'Station A',
+      status: 'Faulted',
+      error_code: 'OtherError',
+      vendor_error_code: '00C313',
+    }, 'en');
+    expect(result.corps).toContain('notifications.connector_error.vendor_error_code');
+  });
+
+  it('connector_error ajoute la signification du code fournisseur quand elle est connue', () => {
+    const withLabel = format('connector_error', {
+      cp_name: 'Station A',
+      status: 'Faulted',
+      error_code: 'OtherError',
+      vendor_error_code: '00C313',
+      vendor_error_label: 'Stop charging at CurrentDemand',
+    }, 'en');
+    expect(withLabel.corps).toContain('notifications.connector_error.vendor_error_label');
+    const without = format('connector_error', { cp_name: 'Station A', error_code: 'X' }, 'en');
+    expect(without.corps).not.toContain('vendor_error_label');
+  });
+
+  it('connector_warning : titre et corps propres, détails partagés, statut omis si null', () => {
+    const result = format('connector_warning', {
+      cp_name: 'Station A',
+      connector_id: 1,
+      status: null,
+      error_code: 'HighTemperature',
+    }, 'en');
+    expect(result.titre).toContain('notifications.connector_warning.title');
+    expect(result.corps).toContain('notifications.connector_warning.body');
+    expect(result.corps).toContain('notifications.connector_error.error_code');
+    expect(result.corps).not.toContain('notifications.connector_error.status');
   });
 
   it('transaction_stopped includes energy and duration', () => {

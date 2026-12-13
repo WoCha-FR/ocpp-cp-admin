@@ -3,7 +3,7 @@
 const mockDb = {
   getChargepointByIdentity: jest.fn(),
   getChargepointById: jest.fn(),
-  upsertChargepoint: jest.fn(),
+  updateChargepointByIdentity: jest.fn(),
   addOcppMessage: jest.fn(),
   bulkUpsertChargepointConfig: jest.fn(),
   upsertChargepointConfig: jest.fn(),
@@ -31,6 +31,7 @@ const mockDb = {
   getChargepointConfigByKey: jest.fn(),
   getChargepointOverrideConfigs: jest.fn(() => []),
   getChargingProfiles: jest.fn(() => []),
+  updateChargingProfileStatus: jest.fn(),
   activateReservationByConnector: jest.fn(),
   expireActiveReservationByConnector: jest.fn(),
   fulfillInUseReservationByConnector: jest.fn(),
@@ -38,7 +39,10 @@ const mockDb = {
   getReservationByOcppId: jest.fn(),
   fulfillReservationByConnectorAndIdTag: jest.fn(() => 0),
   updateTransactionChargingState: jest.fn(),
+  correctServerClosedTransaction: jest.fn(),
+  stopRejectedTransaction: jest.fn(),
   insertErrorEvent: jest.fn(),
+  lookupVendorErrorCode: jest.fn(() => null),
 };
 
 jest.mock('../../src/database', () => mockDb);
@@ -52,6 +56,7 @@ jest.mock('../../src/logger', () => ({
     warn: jest.fn(),
     error: jest.fn(),
     debug: jest.fn(),
+    silly: jest.fn(),
   }),
 }));
 
@@ -60,6 +65,7 @@ const mockPendingRemoteStarts = new Map();
 const mockBroadcast = jest.fn();
 const mockTrackRepeatedAuthReject = jest.fn();
 const mockDebounceAvailabilityNotif = jest.fn((identity, connectorId, fn) => fn());
+const mockCheckConnectorErrorCooldown = jest.fn().mockReturnValue(true);
 
 jest.mock('../../src/ocpp-common', () => ({
   broadcast: mockBroadcast,
@@ -68,7 +74,7 @@ jest.mock('../../src/ocpp-common', () => ({
   trackRepeatedAuthReject: mockTrackRepeatedAuthReject,
   registerCallClientImpl: jest.fn(),
   registerHandlersFn: jest.fn(),
-  checkConnectorErrorCooldown: jest.fn().mockReturnValue(true),
+  checkConnectorErrorCooldown: mockCheckConnectorErrorCooldown,
   debounceAvailabilityNotif: mockDebounceAvailabilityNotif,
 }));
 
@@ -174,7 +180,7 @@ describe('ocpp-server-16 — BootNotification', () => {
       chargePointModel: 'M' + 'X'.repeat(80),
       meterType: '  \u0000Bad<Type>  ',
     });
-    expect(mockDb.upsertChargepoint).toHaveBeenCalledWith(
+    expect(mockDb.updateChargepointByIdentity).toHaveBeenCalledWith(
       'CP001',
       expect.objectContaining({
         vendor: 'img src=x onerror=alert(1',
@@ -216,18 +222,28 @@ describe('ocpp-server-16 — BootNotification', () => {
     expect(mockDb.upsertChargepointConfig).toHaveBeenCalledWith(1, 'HeartbeatInterval', '60', false);
   });
 
-  it('skips ClearChargingProfile when chargepoint has managed profiles in DB', async () => {
-    mockDb.getChargingProfiles.mockReturnValue([{ id: 1, profile_id: 10 }]);
+  it('pushes the managed profiles when the chargepoint has some in DB (new or reset chargepoint)', async () => {
+    mockDb.getChargingProfiles.mockReturnValue([{ id: 1, profile_id: 10, connector_id: 0, stack_level: 0, profile_purpose: 'ChargePointMaxProfile', profile_kind: 'Absolute', schedule_json: JSON.stringify({ chargingRateUnit: 'W', chargingSchedulePeriod: [{ startPeriod: 0, limit: 4000 }] }) }]);
 
     client.call
-      .mockResolvedValueOnce({})  // ClearCache
-      .mockResolvedValueOnce({});  // GetConfiguration {} (no ClearChargingProfile slot)
+      .mockResolvedValueOnce({}) // ClearCache
+      .mockResolvedValueOnce({}) // ClearChargingProfile
+      .mockResolvedValueOnce({ status: 'Accepted' }) // SetChargingProfile
+      .mockResolvedValueOnce({}); // GetConfiguration {}
 
     mockConnectedClients.set('CP001', client);
     client._handlers['BootNotification']({ chargePointVendor: 'X' });
-    await new Promise((resolve) => setImmediate(resolve));
+    for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
 
-    expect(client.call).not.toHaveBeenCalledWith('ClearChargingProfile', expect.anything());
+    expect(client.call).toHaveBeenCalledWith('ClearChargingProfile', {});
+    expect(client.call).toHaveBeenCalledWith('SetChargingProfile', {
+      connectorId: 0,
+      csChargingProfiles: expect.objectContaining({
+        chargingProfileId: 10,
+        chargingProfilePurpose: 'ChargePointMaxProfile',
+      }),
+    });
+    expect(mockDb.updateChargingProfileStatus).toHaveBeenCalledWith(1, 'Accepted');
     expect(client.call).toHaveBeenCalledWith('GetConfiguration', {});
   });
 
@@ -244,6 +260,88 @@ describe('ocpp-server-16 — BootNotification', () => {
     await new Promise((resolve) => setImmediate(resolve));
 
     expect(client.call).toHaveBeenCalledWith('ClearChargingProfile', {});
+  });
+
+  describe('CONF-21 — étape 5 comparée au relevé GetConfiguration', () => {
+    const locked = { key: 'AuthorizeRemoteTxRequests', value: 'true', is_override: 1 };
+
+    async function runInit(reportedValue) {
+      mockDb.getEnabledInitialChargepointConfig.mockReturnValue([]);
+      mockDb.getChargepointOverrideConfigs.mockReturnValue([locked]);
+      // La base garde la valeur verrouillée, quel que soit le relevé
+      mockDb.getChargepointConfigByKey.mockReturnValue(locked);
+      client.call.mockImplementation(async (method) => {
+        if (method === 'GetConfiguration') {
+          return reportedValue === undefined
+            ? {}
+            : { configurationKey: [{ key: 'AuthorizeRemoteTxRequests', value: reportedValue, readonly: false }] };
+        }
+        return { status: 'Accepted' };
+      });
+      mockConnectedClients.set('CP001', client);
+      client._handlers['BootNotification']({ chargePointVendor: 'X' });
+      for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+      return client.call.mock.calls.filter(([m]) => m === 'ChangeConfiguration').map(([, p]) => p);
+    }
+
+    afterEach(() => {
+      mockDb.getChargepointOverrideConfigs.mockReturnValue([]);
+      mockDb.getChargepointConfigByKey.mockReset();
+      client.call.mockReset();
+    });
+
+    it('la borne a déjà la valeur verrouillée → rien envoyé', async () => {
+      expect(await runInit('true')).toEqual([]);
+    });
+
+    it('la borne a une autre valeur → valeur verrouillée renvoyée', async () => {
+      expect(await runInit('false')).toEqual([{ key: 'AuthorizeRemoteTxRequests', value: 'true' }]);
+    });
+
+    it('clé absente du relevé → valeur verrouillée renvoyée', async () => {
+      expect(await runInit(undefined)).toEqual([{ key: 'AuthorizeRemoteTxRequests', value: 'true' }]);
+    });
+  });
+
+  describe('étape 4 comparée au relevé GetConfiguration', () => {
+    const global = { key: 'MeterValueSampleInterval', value: '60' };
+
+    async function runInit(reportedValue) {
+      mockDb.getEnabledInitialChargepointConfig.mockReturnValue([global]);
+      mockDb.getChargepointOverrideConfigs.mockReturnValue([]);
+      // La base a déjà la valeur cible (ancien matériel ou dernière valeur connue)
+      mockDb.getChargepointConfigByKey.mockReturnValue({ key: global.key, value: '60', is_override: 0 });
+      client.call.mockImplementation(async (method) => {
+        if (method === 'GetConfiguration') {
+          return reportedValue === undefined
+            ? {}
+            : { configurationKey: [{ key: global.key, value: reportedValue, readonly: false }] };
+        }
+        return { status: 'Accepted' };
+      });
+      mockConnectedClients.set('CP001', client);
+      client._handlers['BootNotification']({ chargePointVendor: 'X' });
+      for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+      return client.call.mock.calls.filter(([m]) => m === 'ChangeConfiguration').map(([, p]) => p);
+    }
+
+    afterEach(() => {
+      mockDb.getEnabledInitialChargepointConfig.mockReturnValue([]);
+      mockDb.getChargepointConfigByKey.mockReset();
+      client.call.mockReset();
+    });
+
+    it('la borne a déjà la valeur (relevé) → rien envoyé', async () => {
+      expect(await runInit('60')).toEqual([]);
+    });
+
+    it('la borne a une autre valeur, la base est périmée → valeur envoyée', async () => {
+      expect(await runInit('300')).toEqual([{ key: global.key, value: '60' }]);
+    });
+
+    it('relevé échoué (clé absente) → valeur envoyée malgré la base', async () => {
+      expect(await runInit(undefined)).toEqual([{ key: global.key, value: '60' }]);
+    });
   });
 
   it('calls GetConfiguration without params first (happy path, no pagination)', async () => {
@@ -362,6 +460,34 @@ describe('ocpp-server-16 — BootNotification', () => {
 
     expect(mockNotifications.emit).not.toHaveBeenCalledWith('init_config_result', expect.anything());
   });
+
+  it('emits init_config_result for a locked value rejected or not supported (step 5/5)', async () => {
+    mockDb.getEnabledInitialChargepointConfig.mockReturnValue([]);
+    mockDb.getChargepointOverrideConfigs.mockReturnValue([
+      { key: 'KeyL', value: '1' },
+      { key: 'KeyM', value: '2' },
+    ]);
+
+    client.call
+      .mockResolvedValueOnce({})                                  // ClearCache
+      .mockResolvedValueOnce({})                                  // ClearChargingProfile
+      .mockResolvedValueOnce({})                                  // GetConfiguration {}
+      .mockResolvedValueOnce({ status: 'Rejected' })              // KeyL
+      .mockResolvedValueOnce({ status: 'NotSupported' });         // KeyM
+
+    mockConnectedClients.set('CP001', client);
+
+    client._handlers['BootNotification']({ chargePointVendor: 'X' });
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(mockNotifications.emit).toHaveBeenCalledWith('init_config_result', {
+      identity: 'CP001',
+      rebootKeys: [],
+      rejectedKeys: ['KeyL'],
+      notSupportedKeys: ['KeyM'],
+    });
+    mockDb.getChargepointOverrideConfigs.mockReturnValue([]);
+  });
 });
 
 // ── Heartbeat ──
@@ -474,20 +600,65 @@ describe('ocpp-server-16 — StartTransaction', () => {
     expect(result.idTagInfo.status).toBe('Accepted');
   });
 
-  it('returns transactionId=0 when auth fails (mode 1, rfid)', () => {
+  it('M7 — démarrage refusé : la transaction est enregistrée (Rejected) avec un vrai transactionId', () => {
     mockDb.authorizeIdTag.mockReturnValue({ status: 'Invalid', reason: 'expired' });
+    mockDb.createTransaction.mockReturnValue({ transaction_id: 101, status: 'Rejected' });
+    const ts = new Date().toISOString();
     const result = client._handlers['StartTransaction']({
       connectorId: 1,
       idTag: 'EXPIRED',
-      meterStart: 0,
-      timestamp: new Date().toISOString(),
+      meterStart: 40,
+      timestamp: ts,
     });
-    expect(result.transactionId).toBe(0);
+    // La borne a déjà démarré la transaction : elle reçoit un identifiant unique (pas 0)
+    expect(result.transactionId).toBe(101);
     expect(result.idTagInfo.status).toBe('Invalid');
+    expect(mockDb.createTransaction).toHaveBeenCalledWith(
+      1,
+      1,
+      'EXPIRED',
+      40,
+      ts,
+      'rfid',
+      expect.objectContaining({ status: 'Rejected' })
+    );
+    // Ni clôture d'orpheline, ni notification de démarrage
+    expect(mockDb.stopTransaction).not.toHaveBeenCalled();
+    expect(mockNotifications.emit).not.toHaveBeenCalled();
+  });
+
+  it('M7 — StartTransaction refusée retransmise : renvoie la transaction refusée existante', () => {
+    mockDb.authorizeIdTag.mockReturnValue({ status: 'Invalid', reason: 'expired' });
+    const ts = new Date().toISOString();
+    mockDb.getTransactions.mockImplementation((f) =>
+      f.status === 'Rejected'
+        ? [
+            {
+              transaction_id: '55',
+              connector_id: 1,
+              id_tag: 'EXPIRED',
+              meter_start: 40,
+              start_time: ts,
+              stop_time: null,
+              status: 'Rejected',
+            },
+          ]
+        : []
+    );
+    const result = client._handlers['StartTransaction']({
+      connectorId: 1,
+      idTag: 'EXPIRED',
+      meterStart: 40,
+      timestamp: ts,
+    });
+    expect(result.transactionId).toBe(55);
+    expect(mockDb.createTransaction).not.toHaveBeenCalled();
+    mockDb.getTransactions.mockReset();
+    mockDb.getTransactions.mockReturnValue([]);
   });
 
   it('uses remote source when pendingRemoteStarts has connector key', () => {
-    mockPendingRemoteStarts.set('CP001_1', { source: 'remote', userId: null });
+    mockPendingRemoteStarts.set('CP001_1', { source: 'remote', userId: null, idTag: 'TAG001' });
     const result = client._handlers['StartTransaction']({
       connectorId: 1,
       idTag: 'TAG001',
@@ -518,14 +689,18 @@ describe('ocpp-server-16 — StartTransaction', () => {
         meterStart: 0,
         timestamp: new Date().toISOString(),
       });
-      expect(result.transactionId).toBe(0);
+      // Refus enregistré (Rejected) : la borne reçoit un vrai identifiant
+      expect(result.transactionId).toBe(100);
+      expect(mockDb.createTransaction).toHaveBeenCalledWith(
+        1, 1, idTag, 0, expect.any(String), 'rfid', expect.objectContaining({ status: 'Rejected' })
+      );
       expect(result.idTagInfo.status).toBe('Blocked');
       expect(mockDb.authorizeIdTag).not.toHaveBeenCalled();
     }
   );
 
   it('does not block auto-tag when source is remote (normal RemoteStart flow)', () => {
-    mockPendingRemoteStarts.set('CP001_1', { source: 'web', userId: 5 });
+    mockPendingRemoteStarts.set('CP001_1', { source: 'web', userId: 5, idTag: 'WEB-5' });
     mockDb.createTransaction.mockReturnValue({ transaction_id: 200 });
     const result = client._handlers['StartTransaction']({
       connectorId: 1,
@@ -559,7 +734,33 @@ describe('ocpp-server-16 — StartTransaction', () => {
       meterStart: 500,
       timestamp: ts,
     });
-    expect(mockDb.stopTransaction).toHaveBeenCalledWith(99, 500, ts, 'Other');
+    expect(mockDb.stopTransaction).toHaveBeenCalledWith(1, 99, 500, ts, 'Other', 'server');
+    expect(mockDb.createTransaction).toHaveBeenCalled();
+  });
+
+  it('retransmitted StartTransaction (same connector, tag, meter, timestamp) returns the existing transaction', () => {
+    const ts = new Date().toISOString();
+    mockDb.getTransactions.mockReturnValue([
+      { transaction_id: '99', connector_id: 1, id_tag: 'TAG001', meter_start: 500, start_time: ts },
+    ]);
+    const result = client._handlers['StartTransaction']({
+      connectorId: 1,
+      idTag: 'TAG001',
+      meterStart: 500,
+      timestamp: ts,
+    });
+    expect(result.transactionId).toBe(99);
+    expect(mockDb.stopTransaction).not.toHaveBeenCalled();
+    expect(mockDb.createTransaction).not.toHaveBeenCalled();
+  });
+
+  it('a new StartTransaction with another meter/timestamp still closes the orphan', () => {
+    mockDb.getTransactions.mockReturnValue([
+      { transaction_id: '99', connector_id: 1, id_tag: 'TAG001', meter_start: 500, start_time: '2026-01-01T00:00:00Z' },
+    ]);
+    const ts = new Date().toISOString();
+    client._handlers['StartTransaction']({ connectorId: 1, idTag: 'TAG001', meterStart: 900, timestamp: ts });
+    expect(mockDb.stopTransaction).toHaveBeenCalledWith(1, '99', 900, ts, 'Other', 'server');
     expect(mockDb.createTransaction).toHaveBeenCalled();
   });
 
@@ -599,57 +800,67 @@ describe('ocpp-server-16 — StartTransaction', () => {
 // ── StopTransaction ──
 describe('ocpp-server-16 — StopTransaction', () => {
   let client;
+  const HOUR_AGO = () => new Date(Date.now() - 3600000).toISOString();
+  // Transaction active telle que lue avant l'arrêt (recherche par borne + transactionId)
+  const activeTx = (over = {}) => ({
+    id: 7,
+    chargepoint_id: 1,
+    transaction_id: '42',
+    connector_id: 1,
+    id_tag: null,
+    status: 'Active',
+    meter_start: 0,
+    energy: null,
+    start_time: HOUR_AGO(),
+    ...over,
+  });
+  // Résultat de db.stopTransaction : la transaction close
+  const closedResult = (over = {}) => ({
+    tx: {
+      chargepoint_id: 1,
+      transaction_id: '42',
+      connector_id: 1,
+      id_tag: null,
+      meter_start: 0,
+      meter_stop: 1000,
+      start_time: HOUR_AGO(),
+      stop_time: new Date().toISOString(),
+      status: 'Completed',
+      ...over,
+    },
+    closed: true,
+  });
+  const stop = (over = {}) =>
+    client._handlers['StopTransaction']({
+      transactionId: 42,
+      meterStop: 1000,
+      timestamp: new Date().toISOString(),
+      reason: 'Local',
+      ...over,
+    });
 
   beforeEach(() => {
     client = makeClient('CP001');
-    mockDb.getChargepointByIdentity.mockReturnValue({ id: 1 });
-    mockDb.getTransactionByTransactionId.mockReturnValue(null);
+    mockDb.getChargepointByIdentity.mockReturnValue({ id: 1, site_id: 1 });
+    mockDb.getTransactionByTransactionId.mockReturnValue(activeTx());
+    mockDb.stopTransaction.mockReturnValue(closedResult());
+    mockDb.getChargepointById.mockReturnValue({ id: 1, site_id: 1, cpname: 'CP', site_name: 'S' });
+    mockDb.getConnectorsByChargepoint.mockReturnValue([]);
     register16Handlers(client, makeLoggedHandle(client));
   });
 
-  it('calls stopTransaction and returns Accepted', () => {
-    const result = client._handlers['StopTransaction']({
-      transactionId: 42,
-      meterStop: 1000,
-      timestamp: new Date().toISOString(),
-      reason: 'Local',
-    });
-    expect(mockDb.stopTransaction).toHaveBeenCalledWith(42, 1000, expect.any(String), 'Local');
-    expect(result.idTagInfo.status).toBe('Accepted');
-  });
-
-  it('clears charging_state on stop (no 5th arg passed to stopTransaction)', () => {
-    client._handlers['StopTransaction']({
-      transactionId: 42,
-      meterStop: 1000,
-      timestamp: new Date().toISOString(),
-      reason: 'Local',
-    });
-    const call = mockDb.stopTransaction.mock.calls[0];
-    expect(call).toHaveLength(4);
+  it('cherche la transaction par (borne, transactionId) et la clôt côté borne', () => {
+    const result = stop();
+    expect(mockDb.getTransactionByTransactionId).toHaveBeenCalledWith(1, 42);
+    expect(mockDb.stopTransaction).toHaveBeenCalledWith(1, 42, 1000, expect.any(String), 'Local');
+    // Sans idTag dans la requête, idTagInfo est omis (champ facultatif)
+    expect(result).toEqual({});
   });
 
   it('emits site and user notifications when transaction found with valid tag', () => {
-    mockDb.getTransactionByTransactionId.mockReturnValue({
-      chargepoint_id: 1,
-      connector_id: 1,
-      id_tag: 'TAG001',
-      meter_start: 0,
-      meter_stop: 5000,
-      start_time: new Date(Date.now() - 3600000).toISOString(),
-      stop_time: new Date().toISOString(),
-    });
-    mockDb.getChargepointById.mockReturnValue({ id: 1, site_id: 1, cpname: 'TestCP', site_name: 'Site1' });
-    mockDb.getConnectorsByChargepoint.mockReturnValue([]);
+    mockDb.stopTransaction.mockReturnValue(closedResult({ id_tag: 'TAG001', meter_stop: 5000 }));
     mockDb.getIdTagByTag.mockReturnValue({ user_id: 99 });
-
-    client._handlers['StopTransaction']({
-      transactionId: 42,
-      meterStop: 5000,
-      timestamp: new Date().toISOString(),
-      reason: 'Local',
-    });
-
+    stop({ meterStop: 5000 });
     expect(mockNotifications.emit).toHaveBeenCalledWith(
       'site_transaction_stopped',
       expect.objectContaining({ energy_kwh: '5.00' }),
@@ -657,54 +868,21 @@ describe('ocpp-server-16 — StopTransaction', () => {
     );
     expect(mockNotifications.emit).toHaveBeenCalledWith(
       'transaction_stopped',
-      expect.objectContaining({ transaction_id: 42 }),
+      expect.objectContaining({ transaction_id: '42' }),
       expect.objectContaining({ userId: 99 })
     );
   });
 
   it('calls updateConnectorMeterValue with meterStop when transaction found', () => {
-    mockDb.getTransactionByTransactionId.mockReturnValue({
-      chargepoint_id: 1,
-      connector_id: 2,
-      id_tag: null,
-      meter_start: 1000,
-      meter_stop: 6000,
-      start_time: new Date(Date.now() - 3600000).toISOString(),
-      stop_time: new Date().toISOString(),
-    });
-    mockDb.getChargepointById.mockReturnValue({ id: 1, site_id: 1, cpname: 'CP', site_name: 'S' });
-    mockDb.getConnectorsByChargepoint.mockReturnValue([]);
-
-    client._handlers['StopTransaction']({
-      transactionId: 42,
-      meterStop: 6000,
-      timestamp: new Date().toISOString(),
-      reason: 'Local',
-    });
+    mockDb.stopTransaction.mockReturnValue(closedResult({ connector_id: 2, meter_stop: 6000 }));
+    stop({ meterStop: 6000 });
     expect(mockDb.updateConnectorMeterValue).toHaveBeenCalledWith(1, 2, 6000);
   });
 
   it('calls fulfillReservationByConnectorAndIdTag when InUse reservation matches', () => {
-    mockDb.getTransactionByTransactionId.mockReturnValue({
-      chargepoint_id: 1,
-      connector_id: 1,
-      id_tag: 'TAG001',
-      meter_start: 0,
-      meter_stop: 3000,
-      start_time: new Date(Date.now() - 1800000).toISOString(),
-      stop_time: new Date().toISOString(),
-    });
-    mockDb.getChargepointById.mockReturnValue({ id: 1, site_id: 1, cpname: 'CP', site_name: 'S' });
-    mockDb.getConnectorsByChargepoint.mockReturnValue([]);
+    mockDb.stopTransaction.mockReturnValue(closedResult({ id_tag: 'TAG001' }));
     mockDb.fulfillReservationByConnectorAndIdTag.mockReturnValue(1);
-
-    client._handlers['StopTransaction']({
-      transactionId: 42,
-      meterStop: 3000,
-      timestamp: new Date().toISOString(),
-      reason: 'Local',
-    });
-
+    stop();
     expect(mockDb.fulfillReservationByConnectorAndIdTag).toHaveBeenCalledWith(1, 1, 'TAG001');
     expect(mockBroadcast).toHaveBeenCalledWith(
       'reservation_updated',
@@ -713,70 +891,124 @@ describe('ocpp-server-16 — StopTransaction', () => {
     );
   });
 
-  it('corrects meterStop when incoherent (meterStop <= meter_start with energy > 0)', () => {
-    mockDb.getTransactionByTransactionId
-      .mockReturnValueOnce({ status: 'Active', meter_start: 5000, energy: 2000 }) // pre-check
-      .mockReturnValue({ chargepoint_id: 1, connector_id: 1, id_tag: null, meter_start: 5000, meter_stop: 7000, start_time: new Date(Date.now() - 3600000).toISOString(), stop_time: new Date().toISOString() }); // stoppedTx
-    mockDb.getChargepointById.mockReturnValue({ id: 1, site_id: 1, cpname: 'CP', site_name: 'S' });
-    mockDb.getConnectorsByChargepoint.mockReturnValue([]);
+  it('does not broadcast reservation_updated when no InUse reservation matched', () => {
+    mockDb.stopTransaction.mockReturnValue(closedResult({ id_tag: 'TAG001' }));
+    mockDb.fulfillReservationByConnectorAndIdTag.mockReturnValue(0);
+    stop();
+    expect(mockDb.fulfillReservationByConnectorAndIdTag).toHaveBeenCalledWith(1, 1, 'TAG001');
+    expect(mockBroadcast.mock.calls.filter((c) => c[0] === 'reservation_updated')).toHaveLength(0);
+  });
 
-    client._handlers['StopTransaction']({
-      transactionId: 42,
-      meterStop: 5000,
-      timestamp: new Date().toISOString(),
-      reason: 'DeAuthorized',
-    });
+  it('corrects meterStop when incoherent (meterStop <= meter_start with energy > 0)', () => {
+    mockDb.getTransactionByTransactionId.mockReturnValue(
+      activeTx({ meter_start: 5000, energy: 2000 })
+    );
+    mockDb.stopTransaction.mockReturnValue(closedResult({ meter_start: 5000, meter_stop: 7000 }));
+    stop({ meterStop: 5000, reason: 'DeAuthorized' });
     // meterStop corrigé à 5000 + 2000 = 7000
-    expect(mockDb.stopTransaction).toHaveBeenCalledWith(42, 7000, expect.any(String), 'DeAuthorized');
+    expect(mockDb.stopTransaction).toHaveBeenCalledWith(
+      1,
+      42,
+      7000,
+      expect.any(String),
+      'DeAuthorized'
+    );
     expect(mockDb.updateConnectorMeterValue).toHaveBeenCalledWith(1, 1, 7000);
   });
 
-  it('fallback : ferme la tx active du chargeur si transactionId inconnu', () => {
-    mockDb.getTransactionByTransactionId
-      .mockReturnValueOnce(null) // pre-check : pas de correction
-      .mockReturnValueOnce(null) // stoppedTx après stopTransaction : null → fallback
-      .mockReturnValue({ chargepoint_id: 1, connector_id: 1, id_tag: null, meter_start: 0, meter_stop: 1000, start_time: new Date(Date.now() - 3600000).toISOString(), stop_time: new Date().toISOString() }); // après fallback stopTransaction
-    mockDb.getTransactions.mockReturnValue([
-      { transaction_id: '888', start_time: new Date(Date.now() - 3600000).toISOString() },
-    ]);
-    mockDb.getChargepointById.mockReturnValue({ id: 1, site_id: 1, cpname: 'CP', site_name: 'S' });
-    mockDb.getConnectorsByChargepoint.mockReturnValue([]);
-
-    client._handlers['StopTransaction']({
-      transactionId: 0,
-      meterStop: 1000,
-      timestamp: new Date().toISOString(),
-      reason: 'Other',
-    });
-    expect(mockDb.stopTransaction).toHaveBeenCalledWith('888', 1000, expect.any(String), 'Other');
+  it('M2 — StopTransaction retransmis (déjà close par la borne) : aucune notification ni nouvelle clôture', () => {
+    mockDb.getTransactionByTransactionId.mockReturnValue(
+      activeTx({ status: 'Completed', closed_by: 'station', meter_stop: 1000 })
+    );
+    const result = stop();
+    expect(result).toEqual({});
+    expect(mockDb.stopTransaction).not.toHaveBeenCalled();
+    expect(mockDb.correctServerClosedTransaction).not.toHaveBeenCalled();
+    expect(mockNotifications.emit).not.toHaveBeenCalled();
+    expect(mockBroadcast.mock.calls.filter((c) => c[0] === 'transaction_stop')).toHaveLength(0);
   });
 
-  it('does not broadcast reservation_updated when no InUse reservation matched', () => {
-    mockDb.getTransactionByTransactionId.mockReturnValue({
-      chargepoint_id: 1,
-      connector_id: 1,
-      id_tag: 'TAG001',
-      meter_start: 0,
-      meter_stop: 3000,
-      start_time: new Date(Date.now() - 1800000).toISOString(),
-      stop_time: new Date().toISOString(),
-    });
-    mockDb.getChargepointById.mockReturnValue({ id: 1, site_id: 1, cpname: 'CP', site_name: 'S' });
-    mockDb.getConnectorsByChargepoint.mockReturnValue([]);
-    mockDb.fulfillReservationByConnectorAndIdTag.mockReturnValue(0);
+  it('M2 — stopTransaction sans clôture effective (closed=false) : aucune notification', () => {
+    mockDb.stopTransaction.mockReturnValue({ tx: closedResult().tx, closed: false });
+    stop();
+    expect(mockNotifications.emit).not.toHaveBeenCalled();
+  });
 
-    client._handlers['StopTransaction']({
-      transactionId: 42,
-      meterStop: 3000,
-      timestamp: new Date().toISOString(),
-      reason: 'Local',
-    });
-
-    expect(mockDb.fulfillReservationByConnectorAndIdTag).toHaveBeenCalledWith(1, 1, 'TAG001');
-    const reservationBroadcasts = mockBroadcast.mock.calls.filter(
-      (c) => c[0] === 'reservation_updated'
+  it("H4 — l'arrêt réel corrige une transaction close par le serveur, sans notification", () => {
+    mockDb.getTransactionByTransactionId.mockReturnValue(
+      activeTx({ status: 'Completed', closed_by: 'server', meter_stop: 3000 })
     );
-    expect(reservationBroadcasts).toHaveLength(0);
+    mockDb.correctServerClosedTransaction.mockReturnValue({
+      transaction_id: '42',
+      connector_id: 1,
+      meter_stop: 4500,
+      stop_reason: 'EVDisconnected',
+    });
+    const ts = new Date().toISOString();
+    stop({ meterStop: 4500, timestamp: ts, reason: 'EVDisconnected' });
+    expect(mockDb.correctServerClosedTransaction).toHaveBeenCalledWith(
+      1,
+      42,
+      4500,
+      ts,
+      'EVDisconnected'
+    );
+    expect(mockDb.stopTransaction).not.toHaveBeenCalled();
+    expect(mockDb.updateConnectorMeterValue).toHaveBeenCalledWith(1, 1, 4500);
+    expect(mockBroadcast).toHaveBeenCalledWith(
+      'transaction_stop',
+      expect.objectContaining({ transactionId: '42', meterStop: 4500 }),
+      1
+    );
+    expect(mockNotifications.emit).not.toHaveBeenCalled();
+  });
+
+  it("M7 — arrêt d'une transaction refusée : compteur gardé, ni clôture facturée ni notification", () => {
+    mockDb.getTransactionByTransactionId.mockReturnValue(activeTx({ status: 'Rejected' }));
+    const ts = new Date().toISOString();
+    const result = stop({ meterStop: 150, timestamp: ts, reason: 'DeAuthorized' });
+    expect(mockDb.stopRejectedTransaction).toHaveBeenCalledWith(1, 42, 150, ts, 'DeAuthorized');
+    expect(mockDb.stopTransaction).not.toHaveBeenCalled();
+    expect(mockNotifications.emit).not.toHaveBeenCalled();
+    expect(result).toEqual({});
+  });
+
+  it('fallback : ferme la tx active du chargeur si transactionId inconnu', () => {
+    mockDb.getTransactionByTransactionId.mockReturnValue(null);
+    mockDb.getTransactions.mockReturnValue([{ transaction_id: '888', start_time: HOUR_AGO() }]);
+    mockDb.stopTransaction.mockReturnValue(closedResult({ transaction_id: '888' }));
+    stop({ transactionId: 4242, reason: 'Other' });
+    expect(mockDb.stopTransaction).toHaveBeenCalledWith(
+      1,
+      '888',
+      1000,
+      expect.any(String),
+      'Other'
+    );
+  });
+
+  describe('fallback sur transactionId inconnu — jamais ambigu', () => {
+    const active = (id, connectorId) => ({
+      transaction_id: id,
+      connector_id: connectorId,
+      start_time: new Date().toISOString(),
+    });
+
+    beforeEach(() => {
+      mockDb.getTransactionByTransactionId.mockReturnValue(null);
+    });
+
+    it("transactionId 0 : ne ferme JAMAIS la transaction d'un autre connecteur", () => {
+      mockDb.getTransactions.mockReturnValue([active('777', 1)]);
+      stop({ transactionId: 0, meterStop: 10, reason: 'DeAuthorized' });
+      expect(mockDb.stopTransaction).not.toHaveBeenCalled();
+    });
+
+    it('plusieurs transactions actives : pas de repli (on ne sait pas laquelle clore)', () => {
+      mockDb.getTransactions.mockReturnValue([active('701', 1), active('702', 2)]);
+      stop({ transactionId: 9999, meterStop: 10 });
+      expect(mockDb.stopTransaction).not.toHaveBeenCalled();
+    });
   });
 });
 
@@ -820,7 +1052,7 @@ describe('ocpp-server-16 — MeterValues', () => {
         },
       ],
     });
-    expect(mockDb.updateTransactionPowerEnergy).toHaveBeenCalledWith(42, 3500, null);
+    expect(mockDb.updateTransactionPowerEnergy).toHaveBeenCalledWith(1, 42, 3500, null);
   });
 
   it('processes SoC and current values', () => {
@@ -911,7 +1143,7 @@ describe('ocpp-server-16 — MeterValues', () => {
         },
       ],
     });
-    expect(mockDb.updateTransactionPowerEnergy).toHaveBeenCalledWith('777', 3000, null);
+    expect(mockDb.updateTransactionPowerEnergy).toHaveBeenCalledWith(1, '777', 3000, null);
   });
 
   it('returns {} and logs energy for MeterValues on Completed transaction', () => {
@@ -928,6 +1160,32 @@ describe('ocpp-server-16 — MeterValues', () => {
     });
     expect(result).toEqual({});
     expect(mockDb.updateTransactionPowerEnergy).not.toHaveBeenCalled();
+  });
+
+  it('H4 — relevés tardifs d\'une transaction close par le serveur : gardés pour le graphe seulement', () => {
+    mockDb.getTransactionByTransactionId.mockReturnValue({
+      meter_start: 1000,
+      status: 'Completed',
+      closed_by: 'server',
+    });
+    const ts = new Date().toISOString();
+    client._handlers['MeterValues']({
+      connectorId: 1,
+      transactionId: 42,
+      meterValue: [
+        {
+          timestamp: ts,
+          sampledValue: [{ measurand: 'Energy.Active.Import.Register', value: '4000', unit: 'Wh' }],
+        },
+      ],
+    });
+    expect(mockDb.upsertTransactionValues).toHaveBeenCalledWith(
+      1,
+      42,
+      expect.objectContaining({ energieEntry: expect.objectContaining({ energy: 3000 }) })
+    );
+    expect(mockDb.updateTransactionPowerEnergy).not.toHaveBeenCalled();
+    expect(mockBroadcast).not.toHaveBeenCalledWith('transaction_updated', expect.anything(), expect.anything());
   });
 
   it('broadcasts transaction_updated when active transaction exists', () => {
@@ -1013,8 +1271,11 @@ describe('ocpp-server-16 — DataTransfer', () => {
     register16Handlers(client, makeLoggedHandle(client));
   });
 
-  it('returns Accepted', () => {
-    expect(client._handlers['DataTransfer']({})).toEqual({ status: 'Accepted' });
+  // Aucune extension constructeur : la spec 1.6 impose UnknownVendorId pour un vendorId non reconnu
+  it('returns UnknownVendorId (no vendor extension implemented)', () => {
+    expect(client._handlers['DataTransfer']({ vendorId: 'ACME' })).toEqual({
+      status: 'UnknownVendorId',
+    });
   });
 });
 
@@ -1036,7 +1297,7 @@ describe('ocpp-server-16 — StatusNotification', () => {
       'CP001', 'Unavailable', true,
       expect.objectContaining({ error_code: 'NoError' })
     );
-    expect(mockDb.upsertChargepoint).toHaveBeenCalledWith('CP001', { has_connector0: 1 });
+    expect(mockDb.updateChargepointByIdentity).toHaveBeenCalledWith('CP001', { has_connector0: 1 });
   });
 
   it('sanitizes StatusNotification fields before DB writes and notifications', () => {
@@ -1059,15 +1320,71 @@ describe('ocpp-server-16 — StatusNotification', () => {
       null,
       'Unavailable'
     );
+    // Code d'erreur sans Faulted → avertissement
     expect(mockNotifications.emit).toHaveBeenCalledWith(
-      'connector_error',
+      'connector_warning',
       expect.objectContaining({
         status: 'Unavailable',
         error_code: 'OtherError',
+        vendor_error_code: 'err',
         info: 'scriptalert(1)/script',
       }),
       expect.any(Object)
     );
+  });
+
+  it('Faulted → notification connector_error (panne bloquante)', () => {
+    client._handlers['StatusNotification']({
+      connectorId: 1,
+      status: 'Faulted',
+      errorCode: 'OtherError',
+      vendorErrorCode: '00C313',
+    });
+    const types = mockNotifications.emit.mock.calls.map(([type]) => type);
+    expect(types).toContain('connector_error');
+    expect(types).not.toContain('connector_warning');
+    expect(mockNotifications.emit).toHaveBeenCalledWith(
+      'connector_error',
+      expect.objectContaining({ status: 'Faulted', vendor_error_code: '00C313' }),
+      expect.any(Object)
+    );
+  });
+
+  it('code d\'erreur pendant une charge → connector_warning, pas connector_error', () => {
+    client._handlers['StatusNotification']({
+      connectorId: 1,
+      status: 'Charging',
+      errorCode: 'HighTemperature',
+      info: 'High temperature on inlet.',
+    });
+    const types = mockNotifications.emit.mock.calls.map(([type]) => type);
+    expect(types).toContain('connector_warning');
+    expect(types).not.toContain('connector_error');
+  });
+
+  it('code fournisseur connu du dictionnaire → signification dans la notification', () => {
+    mockDb.lookupVendorErrorCode.mockReturnValueOnce({ code: '00C313', label: 'Stop charging at CurrentDemand' });
+    client._handlers['StatusNotification']({
+      connectorId: 1,
+      status: 'Faulted',
+      errorCode: 'OtherError',
+      vendorErrorCode: '00C313',
+    });
+    expect(mockDb.lookupVendorErrorCode).toHaveBeenCalledWith(undefined, undefined, '00C313');
+    expect(mockNotifications.emit).toHaveBeenCalledWith(
+      'connector_error',
+      expect.objectContaining({ vendor_error_label: 'Stop charging at CurrentDemand' }),
+      expect.any(Object)
+    );
+  });
+
+  it('anti-rebond distinct par niveau (clé préfixée par l\'événement)', () => {
+    const checkConnectorErrorCooldown = mockCheckConnectorErrorCooldown;
+    checkConnectorErrorCooldown.mockClear();
+    client._handlers['StatusNotification']({ connectorId: 2, status: 'Charging', errorCode: 'HighTemperature' });
+    client._handlers['StatusNotification']({ connectorId: 2, status: 'Faulted', errorCode: 'HighTemperature' });
+    expect(checkConnectorErrorCooldown).toHaveBeenCalledWith('CP001', 2, 'connector_warning:HighTemperature');
+    expect(checkConnectorErrorCooldown).toHaveBeenCalledWith('CP001', 2, 'connector_error:HighTemperature');
   });
 
   it('derives cpstatus from connectors when cpstatus=Unavailable and connector0 absent', () => {
@@ -1103,7 +1420,16 @@ describe('ocpp-server-16 — StatusNotification', () => {
     const ts = '2026-05-16T15:34:42Z';
     mockDb.getTransactions.mockReturnValue([{ transaction_id: 99, connector_id: 1, meter_start: 500 }]);
     client._handlers['StatusNotification']({ connectorId: 1, status: 'Available', errorCode: 'NoError', timestamp: ts });
-    expect(mockDb.stopTransaction).toHaveBeenCalledWith(99, 500, ts, 'EVDisconnected');
+    expect(mockDb.stopTransaction).toHaveBeenCalledWith(1, 99, 500, ts, 'EVDisconnected', 'server');
+  });
+
+  it('closes the orphan with meter_start + accumulated energy (not meter_start → 0 kWh billed)', () => {
+    const ts = '2026-05-16T15:34:42Z';
+    mockDb.getTransactions.mockReturnValue([
+      { transaction_id: 99, connector_id: 1, meter_start: 500, energy: 7200 },
+    ]);
+    client._handlers['StatusNotification']({ connectorId: 1, status: 'Available', errorCode: 'NoError', timestamp: ts });
+    expect(mockDb.stopTransaction).toHaveBeenCalledWith(1, 99, 7700, ts, 'EVDisconnected', 'server');
   });
 
   it('does not close transaction when connector status is not Available', () => {
@@ -1234,7 +1560,7 @@ describe('ocpp-server-16 — StatusNotification charging_state', () => {
   ])('maps status=%s to chargingState=%s on active transaction', (status, expectedState) => {
     mockDb.getTransactions.mockReturnValue([{ transaction_id: '42', connector_id: 1 }]);
     client._handlers['StatusNotification']({ connectorId: 1, status, errorCode: 'NoError' });
-    expect(mockDb.updateTransactionChargingState).toHaveBeenCalledWith('42', expectedState);
+    expect(mockDb.updateTransactionChargingState).toHaveBeenCalledWith(1, '42', expectedState);
   });
 
   it('does not call updateTransactionChargingState when no active transaction', () => {
@@ -1457,5 +1783,324 @@ describe('ocpp-server-16 — StateRefresh TriggerMessage', () => {
 
     expect(client.call).toHaveBeenCalledWith('TriggerMessage', { requestedMessage: 'BootNotification' });
     expect(client.call).not.toHaveBeenCalledWith('TriggerMessage', { requestedMessage: 'StatusNotification' });
+  });
+});
+
+// ── Lot B : conformité spec ──
+describe('ocpp-server-16 — MeterValues conformité (lot B)', () => {
+  let client;
+  const T1 = '2026-11-22T10:00:00Z';
+  const T2 = '2026-11-22T10:05:00Z';
+
+  beforeEach(() => {
+    client = makeClient('CP001');
+    mockDb.getChargepointByIdentity.mockReturnValue({ id: 1, site_id: 1 });
+    mockDb.getTransactionByTransactionId.mockReturnValue({ meter_start: 1000, status: 'Active' });
+    register16Handlers(client, makeLoggedHandle(client));
+  });
+
+  it('measurand absent = Energy.Active.Import.Register (défaut spec)', () => {
+    client._handlers['MeterValues']({
+      connectorId: 1,
+      transactionId: 42,
+      meterValue: [{ timestamp: T1, sampledValue: [{ value: '4200' }] }],
+    });
+    expect(mockDb.updateTransactionPowerEnergy).toHaveBeenCalledWith(1, 42, null, 4200);
+    expect(mockDb.updateConnectorMeterValue).toHaveBeenCalledWith(1, 1, 4200);
+  });
+
+  it("une tension phase-à-phase n'écrase pas la tension L1", () => {
+    client._handlers['MeterValues']({
+      connectorId: 1,
+      transactionId: 42,
+      meterValue: [{ timestamp: T1, sampledValue: [
+        { measurand: 'Voltage', value: '230', phase: 'L1-N' },
+        { measurand: 'Voltage', value: '398', phase: 'L1-L2' },
+        { measurand: 'Voltage', value: '399', phase: 'L2-L3' },
+      ]}],
+    });
+    const tv = mockDb.upsertTransactionValues.mock.calls[0][2];
+    expect(tv.tensionEntry.l1).toBe(230);
+    expect(tv.tensionEntry.l2).toBeNull();
+  });
+
+  it('puissance totale prioritaire sur les puissances par phase', () => {
+    client._handlers['MeterValues']({
+      connectorId: 1,
+      transactionId: 42,
+      meterValue: [{ timestamp: T1, sampledValue: [
+        { measurand: 'Power.Active.Import', value: '2400', unit: 'W', phase: 'L1' },
+        { measurand: 'Power.Active.Import', value: '7.2', unit: 'kW' },
+        { measurand: 'Power.Active.Import', value: '2400', unit: 'W', phase: 'L2' },
+      ]}],
+    });
+    expect(mockDb.updateTransactionPowerEnergy).toHaveBeenCalledWith(1, 42, 7200, null);
+  });
+
+  it('puissance par phase seule : somme des phases', () => {
+    client._handlers['MeterValues']({
+      connectorId: 1,
+      transactionId: 42,
+      meterValue: [{ timestamp: T1, sampledValue: [
+        { measurand: 'Power.Active.Import', value: '2400', unit: 'W', phase: 'L1' },
+        { measurand: 'Power.Active.Import', value: '2400', unit: 'W', phase: 'L2' },
+        { measurand: 'Power.Active.Import', value: '2400', unit: 'W', phase: 'L3' },
+      ]}],
+    });
+    expect(mockDb.updateTransactionPowerEnergy).toHaveBeenCalledWith(1, 42, 7200, null);
+  });
+
+  it('un lot (plusieurs meterValue) alimente un point de graphe PAR entrée horodatée', () => {
+    client._handlers['MeterValues']({
+      connectorId: 1,
+      transactionId: 42,
+      meterValue: [
+        { timestamp: T1, sampledValue: [{ measurand: 'Energy.Active.Import.Register', value: '1500' }] },
+        { timestamp: T2, sampledValue: [{ measurand: 'Energy.Active.Import.Register', value: '2100' }] },
+      ],
+    });
+    expect(mockDb.upsertTransactionValues).toHaveBeenCalledTimes(2);
+    const xs = mockDb.upsertTransactionValues.mock.calls.map((c) => c[2].energieEntry.x);
+    expect(xs).toEqual([Date.parse(T1) / 1000, Date.parse(T2) / 1000]);
+    // L'énergie courante retenue est la dernière du lot
+    expect(mockDb.updateTransactionPowerEnergy).toHaveBeenCalledWith(1, 42, null, 2100);
+  });
+
+  it('énergie sur le connecteur 0 : compteur de la borne', () => {
+    client._handlers['MeterValues']({
+      connectorId: 0,
+      meterValue: [{ timestamp: T1, sampledValue: [{ value: '9000' }] }],
+    });
+    expect(mockDb.updateChargepointMeterValue).toHaveBeenCalledWith(1, 9000);
+    expect(mockDb.updateConnectorMeterValue).not.toHaveBeenCalled();
+  });
+});
+
+describe('ocpp-server-16 — conformité (lot B) : divers', () => {
+  let client;
+
+  beforeEach(() => {
+    client = makeClient('CP001');
+    mockDb.getChargepointByIdentity.mockReturnValue({ id: 1, mode: 1, site_id: 1 });
+    mockDb.getConnectorByChargepointAndId.mockReturnValue(null);
+    mockDb.getConnectorsByChargepoint.mockReturnValue([]);
+    mockDb.getTransactions.mockReturnValue([]);
+    register16Handlers(client, makeLoggedHandle(client));
+  });
+
+  it("'StrongRiderFailure' (absent de l'énumération 1.6) est ramené à OtherError", () => {
+    client._handlers['StatusNotification']({
+      connectorId: 1, status: 'Faulted', errorCode: 'StrongRiderFailure',
+    });
+    expect(mockDb.upsertConnector).toHaveBeenCalledWith(
+      1, 1, 'Faulted', 'OtherError', null, null, null, null, 'Faulted'
+    );
+  });
+
+  it.each([[undefined], [{ value: 'abc' }], [{ value: '' }]])(
+    'BootNotification : interval jamais NaN (config %p)',
+    (cfg) => {
+      mockDb.getInitialChargepointConfigByKey.mockReturnValueOnce(cfg);
+      const res = client._handlers['BootNotification']({
+        chargePointVendor: 'V', chargePointModel: 'M',
+      });
+      expect(res.interval).toBe(300);
+    }
+  );
+
+  it('Authorize : expiryDate est un date-time complet même si la date stockée est une date seule', () => {
+    mockDb.authorizeIdTag.mockReturnValue({
+      status: 'Accepted',
+      tag: { expiry_date: '2099-12-31' },
+    });
+    const res = client._handlers['Authorize']({ idTag: 'TAG1' });
+    expect(res.idTagInfo.expiryDate).toBe('2099-12-31T00:00:00Z');
+  });
+});
+
+// ── Lot E : autorisation (H3 / M1 / M9) ──
+describe('ocpp-server-16 — lot E autorisation', () => {
+  let client;
+  const ts = () => new Date().toISOString();
+
+  beforeEach(() => {
+    client = makeClient('CP001');
+    mockDb.getChargepointByIdentity.mockReturnValue({ id: 1, mode: 1, site_id: 1 });
+    mockDb.getConnectorsByChargepoint.mockReturnValue([]);
+    mockDb.getIdTagByTag.mockReturnValue(null);
+    mockDb.getTransactions.mockReturnValue([]);
+    mockDb.createTransaction.mockReturnValue({ transaction_id: 300 });
+    register16Handlers(client, makeLoggedHandle(client));
+  });
+
+  describe('H3 — Authorize d’un badge généré (AuthorizeRemoteTxRequests=true)', () => {
+    it('accepté si un démarrage à distance avec ce badge est en attente sur cette borne', () => {
+      mockPendingRemoteStarts.set('CP001_1', { source: 'web', userId: null, idTag: 'ADMIN' });
+      const result = client._handlers['Authorize']({ idTag: 'ADMIN' });
+      expect(result.idTagInfo.status).toBe('Accepted');
+      expect(mockDb.addIdTagEvent).not.toHaveBeenCalled();
+      // L'attente n'est pas consommée : le StartTransaction qui suit en a besoin
+      expect(mockPendingRemoteStarts.has('CP001_1')).toBe(true);
+    });
+
+    it('bloqué sans démarrage à distance en attente', () => {
+      const result = client._handlers['Authorize']({ idTag: 'ADMIN' });
+      expect(result.idTagInfo.status).toBe('Blocked');
+    });
+
+    it('bloqué si l’attente concerne un autre badge ou une autre borne', () => {
+      mockPendingRemoteStarts.set('CP001_1', { source: 'web', idTag: 'MGR-1' });
+      mockPendingRemoteStarts.set('CP002_1', { source: 'web', idTag: 'ADMIN' });
+      expect(client._handlers['Authorize']({ idTag: 'ADMIN' }).idTagInfo.status).toBe('Blocked');
+    });
+  });
+
+  describe('M9 — démarrage à distance en attente', () => {
+    it('un AUTRE badge présenté sur le connecteur pendant l’attente reste contrôlé', () => {
+      mockPendingRemoteStarts.set('CP001_1', { source: 'web', userId: 5, idTag: 'WEB-5' });
+      mockDb.authorizeIdTag.mockReturnValue({ status: 'Blocked', reason: 'inactive_tag' });
+      const result = client._handlers['StartTransaction']({
+        connectorId: 1,
+        idTag: 'STOLEN-BADGE',
+        meterStart: 0,
+        timestamp: ts(),
+      });
+      expect(mockDb.authorizeIdTag).toHaveBeenCalledWith('STOLEN-BADGE', 1);
+      expect(result.idTagInfo.status).toBe('Blocked');
+      // L'attente du vrai démarrage à distance n'est pas consommée
+      expect(mockPendingRemoteStarts.has('CP001_1')).toBe(true);
+    });
+
+    it('le badge du démarrage à distance démarre sans contrôle, avec la source mémorisée', () => {
+      mockPendingRemoteStarts.set('CP001_1', { source: 'web', userId: 5, idTag: 'WEB-5' });
+      const result = client._handlers['StartTransaction']({
+        connectorId: 1,
+        idTag: 'WEB-5',
+        meterStart: 0,
+        timestamp: ts(),
+      });
+      expect(result.idTagInfo.status).toBe('Accepted');
+      expect(mockDb.authorizeIdTag).not.toHaveBeenCalled();
+      expect(mockDb.createTransaction.mock.calls[0][5]).toBe('web');
+      expect(mockPendingRemoteStarts.has('CP001_1')).toBe(false);
+    });
+  });
+
+  describe('M1 — idTagInfo de StopTransaction.conf', () => {
+    const stop = (idTag, txIdTag = 'TAG001') => {
+      mockDb.getTransactionByTransactionId.mockReturnValue({
+        transaction_id: '42',
+        status: 'Active',
+        id_tag: txIdTag,
+        meter_start: 0,
+      });
+      mockDb.stopTransaction.mockReturnValue({ tx: null, closed: false });
+      return client._handlers['StopTransaction']({
+        transactionId: 42,
+        meterStop: 100,
+        timestamp: ts(),
+        ...(idTag !== undefined ? { idTag } : {}),
+      });
+    };
+
+    it('badge bloqué : Blocked (la borne ne doit pas le garder Accepted en cache)', () => {
+      mockDb.authorizeIdTag.mockReturnValue({ status: 'Blocked', tag: { expiry_date: null } });
+      expect(stop('TAG-BLOCKED').idTagInfo).toEqual({ status: 'Blocked' });
+    });
+
+    it('badge inconnu : Invalid', () => {
+      mockDb.authorizeIdTag.mockReturnValue({ status: 'Invalid', tag: null });
+      expect(stop('UNKNOWN').idTagInfo).toEqual({ status: 'Invalid' });
+    });
+
+    it('badge valide : Accepted avec expiryDate quand le badge expire', () => {
+      mockDb.authorizeIdTag.mockReturnValue({
+        status: 'Accepted',
+        tag: { expiry_date: '2030-01-01T00:00:00Z' },
+      });
+      expect(stop('TAG001').idTagInfo).toEqual({
+        status: 'Accepted',
+        expiryDate: '2030-01-01T00:00:00Z',
+      });
+    });
+
+    it('sans idTag : idTagInfo omis', () => {
+      expect(stop(undefined)).toEqual({});
+      expect(mockDb.authorizeIdTag).not.toHaveBeenCalled();
+    });
+
+    it('badge généré : Accepted pour sa propre transaction, Blocked sinon', () => {
+      expect(stop('WEB-5', 'WEB-5').idTagInfo).toEqual({ status: 'Accepted' });
+      expect(stop('WEB-5', 'TAG001').idTagInfo).toEqual({ status: 'Blocked' });
+    });
+
+    it('mode libre (3) : Accepted', () => {
+      mockDb.getChargepointByIdentity.mockReturnValue({ id: 1, mode: 3, site_id: 1 });
+      expect(stop('ANY').idTagInfo).toEqual({ status: 'Accepted' });
+    });
+  });
+});
+
+// ── Lot 2 : borne sans site = inactive, quel que soit son mode ──
+describe('ocpp-server-16 — borne sans site (inactive)', () => {
+  let client;
+
+  beforeEach(() => {
+    client = makeClient('CP001');
+    mockDb.createTransaction.mockReturnValue({ transaction_id: 200 });
+    mockDb.getConnectorsByChargepoint.mockReturnValue([]);
+    mockDb.getIdTagByTag.mockReturnValue(null);
+    mockDb.authorizeIdTag.mockReturnValue({ status: 'Blocked', reason: 'chargepoint_no_site', tag: null });
+    register16Handlers(client, makeLoggedHandle(client));
+  });
+
+  it('Authorize : mode libre refusé sans site', () => {
+    mockDb.getChargepointByIdentity.mockReturnValue({ id: 1, mode: 3, site_id: null });
+    const result = client._handlers['Authorize']({ idTag: 'ANY001' });
+    expect(result.idTagInfo.status).toBe('Blocked');
+  });
+
+  it.each([1, 3])('StartTransaction mode %i : session enregistrée refusée (jamais facturée)', (mode) => {
+    mockDb.getChargepointByIdentity.mockReturnValue({ id: 1, mode, site_id: null });
+    client._handlers['StartTransaction']({ connectorId: 1, idTag: 'ANY001', meterStart: 0, timestamp: new Date().toISOString() });
+    expect(mockDb.createTransaction).toHaveBeenCalledWith(
+      1, 1, 'ANY001', 0, expect.any(String), expect.any(String),
+      expect.objectContaining({ status: 'Rejected' })
+    );
+    expect(mockDb.addIdTagEvent).toHaveBeenCalledWith(1, null, 'ANY001', 'Blocked', 'chargepoint_no_site', 'authorize');
+  });
+
+  it('StartTransaction : un démarrage à distance en attente ne passe pas non plus', () => {
+    mockDb.getChargepointByIdentity.mockReturnValue({ id: 1, mode: 1, site_id: null });
+    mockPendingRemoteStarts.set('CP001_1', { source: 'web', userId: 5, idTag: 'WEB-5' });
+    client._handlers['StartTransaction']({ connectorId: 1, idTag: 'WEB-5', meterStart: 0, timestamp: new Date().toISOString() });
+    expect(mockDb.createTransaction).toHaveBeenCalledWith(
+      1, 1, 'WEB-5', 0, expect.any(String), 'web',
+      expect.objectContaining({ status: 'Rejected' })
+    );
+  });
+
+  it('Plug & Charge (mode 2) : aucun démarrage ni badge MGR-null sans site', () => {
+    mockDb.getConnectorByChargepointAndId.mockReturnValue(null);
+    mockDb.getChargepointByIdentity.mockReturnValue({ id: 1, mode: 2, site_id: null, cpstatus: 'Available' });
+    client._handlers['StatusNotification']({ connectorId: 1, status: 'Preparing', errorCode: 'NoError' });
+    expect(mockDb.createIdTag).not.toHaveBeenCalled();
+    expect(mockPendingRemoteStarts.size).toBe(0);
+  });
+
+  it('Plug & Charge (mode 2) : démarrage normal avec un site (témoin)', () => {
+    mockDb.getConnectorByChargepointAndId.mockReturnValue(null);
+    mockDb.getChargepointByIdentity.mockReturnValue({ id: 1, mode: 2, site_id: 7, cpstatus: 'Available' });
+    client._handlers['StatusNotification']({ connectorId: 1, status: 'Preparing', errorCode: 'NoError' });
+    expect(mockPendingRemoteStarts.size).toBe(1);
+    expect([...mockPendingRemoteStarts.values()][0].idTag).toBe('MGR-7');
+  });
+
+  it('StopTransaction.conf : mode libre sans site → pas « Accepted » d’office', () => {
+    mockDb.getChargepointByIdentity.mockReturnValue({ id: 1, mode: 3, site_id: null });
+    mockDb.stopTransaction.mockReturnValue({ tx: { id: 9, transaction_id: 200 }, closed: true });
+    mockDb.getTransactionByTransactionId.mockReturnValue({ id: 9, transaction_id: 200, status: 'Active', id_tag: 'ANY001' });
+    const result = client._handlers['StopTransaction']({ transactionId: 200, idTag: 'ANY001', meterStop: 100, timestamp: new Date().toISOString() });
+    expect(result.idTagInfo.status).toBe('Blocked');
   });
 });
